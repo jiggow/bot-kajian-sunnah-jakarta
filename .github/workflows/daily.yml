@@ -2,8 +2,8 @@ name: Daily Kajian Poster
 
 on:
   schedule:
-    # Berjalan jam 22:30 UTC = 05:30 WIB (Pagi hari)
-    - cron: '30 22 * * *'
+    # 21:00 UTC = Jam 04:00 Pagi WIB
+    - cron: '0 21 * * *'
   workflow_dispatch: # Tombol manual untuk trigger kapan saja lewat web GitHub
 
 jobs:
@@ -23,5 +23,5 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
         run: |
-          pip install requests
+          pip install requests Pillow
           python poster.py
