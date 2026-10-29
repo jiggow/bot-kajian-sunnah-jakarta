@@ -1,31 +1,40 @@
 import os
 import re
 import json
-import urllib.request
+import hashlib
 import requests
 from datetime import datetime, timezone, timedelta
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
-SOURCE_CHANNEL = os.getenv("SOURCE_CHANNEL", "jadwalkajianID")
+
+# Multi-Sumber Telegram (Jabodetabek Umum + Khusus Bekasi)
+SOURCES = ["jadwalkajianID", "kajiansunnahbekasi"]
 
 WIB = timezone(timedelta(hours=7))
 
 # Filter Wilayah Jabodetabek
 JABODETABEK_REGIONS = [
+    # Jakarta
     "jakarta", "jaksel", "jaktim", "jakbar", "jakpus", "jakut", "dki",
     "tebet", "kuningan", "kebayoran", "blok m", "cempaka putih", "pondok kelapa",
     "ceger", "cilangkap", "rawamangun", "matraman", "pasar minggu", "kalibata",
     "jagakarsa", "mampang", "pancoran", "setiabudi", "tanah abang", "kelapa gading",
     "sunter", "kemayoran", "palmerah", "kebon jeruk", "kembangan", "grogol",
+    # Bogor
     "bogor", "cibinong", "cileungsi", "sentul", "gunung putri", "bojonggede",
     "parung", "sukaraja", "dramaga", "ciawi",
+    # Depok
     "depok", "cinere", "sawangan", "margonda", "cimanggis", "beji", "sukmajaya",
     "cilodong", "tapos", "bojongsari", "citayam",
+    # Tangerang & Tangsel
     "tangerang", "tangsel", "tang-sel", "bsd", "bintaro", "ciputat", "pamulang",
     "serpong", "ciledug", "karawaci", "alam sutera", "gading serpong", "curug",
+    # Bekasi
     "bekasi", "cikarang", "tambun", "cibitung", "pondok gede", "jatiasih",
-    "mustika jaya", "rawajitu", "pekayon", "summarecon bekasi",
+    "mustika jaya", "rawajitu", "pekayon", "summarecon bekasi", "galaxy",
+    "jatibening", "dukuh zamrud", "harapan indah", "kranji", "bintara",
+    # Perbatasan
     "cibubur"
 ]
 
@@ -37,7 +46,14 @@ LUAR_REGIONS = [
     "pontianak", "manado", "bali", "denpasar", "lombok", "mataram", "jember", "banyuwangi", "kediri"
 ]
 
-def is_jabodetabek(text):
+NON_PAMFLET_KEYWORDS = [
+    "mbok berek", "ayam goreng", "suasana gedung", "denah lokasi", "tempat parkir"
+]
+
+def is_jabodetabek(text, source_channel=""):
+    if source_channel == "kajiansunnahbekasi":
+        return True
+
     t = text.lower()
     header_match = re.search(r'&lt;&lt;(.*?)&gt;&gt;', t)
     if header_match:
@@ -78,57 +94,67 @@ def get_dates():
 
     return masehi_str, hijri_str
 
-def fetch_source_posters():
-    url = f"https://t.me/s/{SOURCE_CHANNEL}"
+def fetch_all_posters():
     headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
     
-    offline_photos = []
-    online_photos = []
+    raw_offline_photos = []
+    raw_online_photos = []
+    seen_urls = set()
 
-    try:
-        r = requests.get(url, headers=headers, timeout=15)
-        html = r.text
-    except Exception as e:
-        print(f"[ERROR] Gagal membuka sumber {url}: {e}")
-        return offline_photos, online_photos
-
-    raw_msgs = re.findall(
-        r'<div class=\"tgme_widget_message_wrap[^\"]*\".*?</div>\s*</div>\s*</div>',
-        html,
-        re.DOTALL
-    )
-
-    last_caption = ""
-
-    for m in raw_msgs:
-        photos = re.findall(r'background-image:url\(\'(https://cdn\d*\.telesco\.pe/file/[^\']+)\'\)', m)
-        if not photos:
+    for source in SOURCES:
+        url = f"https://t.me/s/{source}"
+        print(f"[INFO] Mengambil data dari @{source}...")
+        try:
+            r = requests.get(url, headers=headers, timeout=15)
+            html = r.text
+        except Exception as e:
+            print(f"[ERROR] Gagal membuka sumber {url}: {e}")
             continue
 
-        text_match = re.search(r'<div class=\"tgme_widget_message_text[^\"]*\"[^>]*>(.*?)</div>', m, re.DOTALL)
-        if text_match:
-            clean = re.sub(r'<[^>]+>', ' ', text_match.group(1))
-            caption = clean.strip()
-            last_caption = caption
-        else:
-            caption = last_caption
+        raw_msgs = re.findall(
+            r'<div class=\"tgme_widget_message_wrap[^\"]*\".*?</div>\s*</div>\s*</div>',
+            html,
+            re.DOTALL
+        )
 
-        caption_lower = caption.lower()
-        is_online = any(k in caption_lower for k in [
-            "online", "zoom", "live streaming", "youtube", "g-meet", "google meet", "radio rodja"
-        ])
+        last_caption = ""
 
-        if is_online:
+        for m in raw_msgs:
+            photos = re.findall(r'background-image:url\(\'(https://cdn\d*\.telesco\.pe/file/[^\']+)\'\)', m)
+            if not photos:
+                continue
+
+            text_match = re.search(r'<div class=\"tgme_widget_message_text[^\"]*\"[^>]*>(.*?)</div>', m, re.DOTALL)
+            if text_match:
+                clean = re.sub(r'<[^>]+>', ' ', text_match.group(1))
+                caption = clean.strip()
+                last_caption = caption
+            else:
+                caption = last_caption
+
+            caption_lower = caption.lower()
+
+            if any(bad in caption_lower for bad in NON_PAMFLET_KEYWORDS):
+                continue
+
+            has_physical_venue = is_jabodetabek(caption, source)
+
+            is_purely_online = (
+                ("zoom" in caption_lower or "khusus online" in caption_lower or "webinar" in caption_lower)
+                and not has_physical_venue
+            )
+
             for p_url in photos:
-                if p_url not in online_photos:
-                    online_photos.append(p_url)
-        else:
-            if is_jabodetabek(caption):
-                for p_url in photos:
-                    if p_url not in offline_photos:
-                        offline_photos.append(p_url)
+                if p_url in seen_urls:
+                    continue
+                seen_urls.add(p_url)
 
-    return offline_photos, online_photos
+                if is_purely_online:
+                    raw_online_photos.append((p_url, caption))
+                elif has_physical_venue:
+                    raw_offline_photos.append((p_url, caption))
+
+    return raw_offline_photos, raw_online_photos
 
 def send_message(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -140,30 +166,40 @@ def send_message(text):
     r = requests.post(url, json=payload, timeout=15)
     return r.json()
 
-def send_albums(photos, category_name="Offline"):
-    if not photos:
-        print(f"[INFO] Tidak ada poster {category_name}.")
+def download_and_deduplicate(photo_tuples, seen_image_hashes):
+    unique_photos = []
+    
+    for p_url, caption in photo_tuples:
+        try:
+            resp = requests.get(p_url, timeout=12)
+            if resp.status_code == 200:
+                img_hash = hashlib.md5(resp.content).hexdigest()
+                if img_hash in seen_image_hashes:
+                    print(f"[REDUNDANT SKIP] Poster duplikat dilewati: {caption[:50]}...")
+                    continue
+                
+                seen_image_hashes.add(img_hash)
+                unique_photos.append((resp.content, caption))
+        except Exception as e:
+            print(f"[WARN] Gagal download poster: {e}")
+
+    return unique_photos
+
+def send_albums_from_bytes(photo_items, category_name="Offline"):
+    if not photo_items:
+        print(f"[INFO] Tidak ada poster unik untuk {category_name}.")
         return
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMediaGroup"
-    chunks = [photos[i:i + 10] for i in range(0, len(photos), 10)]
+    chunks = [photo_items[i:i + 10] for i in range(0, len(photo_items), 10)]
 
     for idx, chunk in enumerate(chunks, 1):
         files = {}
         media = []
-        for i, photo_url in enumerate(chunk):
-            try:
-                # Download gambar ke memory
-                img_resp = requests.get(photo_url, timeout=10)
-                if img_resp.status_code == 200:
-                    field_name = f"photo_{i}"
-                    files[field_name] = (f"{field_name}.jpg", img_resp.content, "image/jpeg")
-                    media.append({"type": "photo", "media": f"attach://{field_name}"})
-            except Exception as dl_err:
-                print(f"[WARN] Gagal download poster: {dl_err}")
-
-        if not media:
-            continue
+        for i, (img_bytes, caption) in enumerate(chunk):
+            field_name = f"photo_{i}"
+            files[field_name] = (f"{field_name}.jpg", img_bytes, "image/jpeg")
+            media.append({"type": "photo", "media": f"attach://{field_name}"})
 
         data = {
             "chat_id": CHANNEL_ID,
@@ -171,35 +207,36 @@ def send_albums(photos, category_name="Offline"):
         }
 
         try:
-            r = requests.post(url, data=data, files=files, timeout=40)
+            r = requests.post(url, data=data, files=files, timeout=45)
             if r.status_code == 200:
-                print(f"[SUCCESS] Album {category_name} #{idx} ({len(media)} poster) terkirim.")
+                print(f"[SUCCESS] Album {category_name} #{idx} ({len(media)} poster unik) terkirim.")
             else:
                 print(f"[ERROR] Telegram API Error: {r.status_code} - {r.text}")
         except Exception as e:
             print(f"[ERROR] Gagal kirim album {category_name} #{idx}: {e}")
 
 def run_daily_job():
-    print("=== MEMULAI UPDATE HARIAN KAJIAN JABODETABEK ===")
+    print("=== MEMULAI UPDATE HARIAN (MULTI-SUMBER + ANTI DUPLIKAT) ===")
     masehi, hijri = get_dates()
 
-    offline_posters, online_posters = fetch_source_posters()
-    print(f"Poster Offline Jabodetabek: {len(offline_posters)}")
-    print(f"Poster Online: {len(online_posters)}")
+    raw_offline, raw_online = fetch_all_posters()
+    print(f"Total kandidat Offline: {len(raw_offline)} | Online: {len(raw_online)}")
 
-    # 1. Kirim Poster Offline Jabodetabek
-    if offline_posters:
-        print("Mengirim album poster offline...")
-        send_albums(offline_posters, category_name="Offline Jabodetabek")
+    seen_hashes = set()
 
-    # 2. Kirim Pembatas Kajian Online
-    pembatas_text = f"Kajian Online\n{masehi}\n{hijri}"
-    send_message(pembatas_text)
+    # 1. Kirim Offline Jabodetabek + Bekasi
+    unique_offline = download_and_deduplicate(raw_offline, seen_hashes)
+    print(f"Total Offline Unik: {len(unique_offline)}")
+    if unique_offline:
+        send_albums_from_bytes(unique_offline, category_name="Offline Jabodetabek & Bekasi")
 
-    # 3. Kirim Poster Online
-    if online_posters:
-        print("Mengirim album poster online...")
-        send_albums(online_posters, category_name="Online")
+    # 2. Kirim Pembatas & Online
+    unique_online = download_and_deduplicate(raw_online, seen_hashes)
+    print(f"Total Online Unik: {len(unique_online)}")
+    if unique_online:
+        pembatas_text = f"Kajian Online\n{masehi}\n{hijri}"
+        send_message(pembatas_text)
+        send_albums_from_bytes(unique_online, category_name="Online")
 
     print("=== SELESAI UPDATE HARIAN ===")
 
