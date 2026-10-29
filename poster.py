@@ -10,7 +10,12 @@ from datetime import datetime, timezone, timedelta
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
 
-SOURCES = ["jadwalkajianID", "kajiansunnahbekasi"]
+# Multi-Sumber: Umum Jabodetabek, Feed Khusus Online, dan Khusus Bekasi
+SOURCES = [
+    "jadwalkajianID",
+    "jadwalkajianID?q=%23kajianonline",
+    "kajiansunnahbekasi"
+]
 
 WIB = timezone(timedelta(hours=7))
 
@@ -42,7 +47,7 @@ LUAR_REGIONS = [
 ]
 
 def is_jabodetabek(text, source_channel=""):
-    if source_channel == "kajiansunnahbekasi":
+    if "kajiansunnahbekasi" in source_channel:
         return True
 
     t = text.lower()
@@ -67,18 +72,17 @@ def is_jabodetabek(text, source_channel=""):
         
     return has_jabo
 
-def is_online_kajian(caption):
+def is_online_kajian(caption, source=""):
+    if "kajianonline" in source:
+        return True
     c = caption.lower()
     keywords = [
-        "kajian online", "khusus online", "<< online", "- online >>",
+        "kajian online", "khusus online", "<< online", "online >>",
         "zoom id", "id zoom", "link zoom", "id rapat", "hanya online",
-        "live streaming zoom", "halaqah virtual", "virtual adab", "via zoom"
+        "live streaming zoom", "halaqah virtual", "virtual adab", "via zoom",
+        "#kajianonline", "meeting id"
     ]
-    if any(k in c for k in keywords):
-        return True
-    if "zoom" in c and not any(v in c for v in ["masjid", "gedung", "jl.", "jalan", "g-maps"]):
-        return True
-    return False
+    return any(k in c for k in keywords)
 
 def get_dates():
     now = datetime.now(WIB)
@@ -107,7 +111,7 @@ def fetch_all_posters():
 
     for source in SOURCES:
         url = f"https://t.me/s/{source}"
-        print(f"[INFO] Mengambil data dari @{source}...")
+        print(f"[INFO] Mengambil data dari {source}...")
         try:
             r = requests.get(url, headers=headers, timeout=15)
             html = r.text
@@ -124,13 +128,17 @@ def fetch_all_posters():
         last_caption = ""
 
         for m in raw_msgs:
-            # Ambil HANYA gambar pembungkus utama (Full-Size), hindari thumbnail blur
+            # Ambil hanya gambar utama (Full Size)
             photos = re.findall(r'<a[^>]+class=\"[^\"]*tgme_widget_message_photo_wrap[^\"]*\"[^>]+style=\"background-image:url\(\'([^\']+)\'\)\"', m)
             if not photos:
                 photos = re.findall(r'background-image:url\(\'(https://cdn\d*\.telesco\.pe/file/[^\']+)\'\)', m)
 
             if not photos:
                 continue
+
+            # KUNCI UTAMA: HANYA AMBIL FOTO PERTAMA (PAMFLET RESMI) DARI SETIAP KAJIAN
+            # Foto ke-2, ke-3, dst (kubah, pintu kaca, meja resto) LANGSUNG DIBUANG!
+            primary_photo = photos[0]
 
             text_match = re.search(r'<div class=\"tgme_widget_message_text[^\"]*\"[^>]*>(.*?)</div>', m, re.DOTALL)
             if text_match:
@@ -140,18 +148,15 @@ def fetch_all_posters():
             else:
                 caption = last_caption
 
-            # 1. Cek Kajian Online terlebih dahulu
-            if is_online_kajian(caption):
-                for p_url in photos:
-                    if p_url not in seen_urls:
-                        seen_urls.add(p_url)
-                        raw_online_photos.append((p_url, caption))
-            # 2. Cek Kajian Offline Jabodetabek
+            if primary_photo in seen_urls:
+                continue
+            seen_urls.add(primary_photo)
+
+            # Klasifikasi Online vs Offline
+            if is_online_kajian(caption, source):
+                raw_online_photos.append((primary_photo, caption))
             elif is_jabodetabek(caption, source):
-                for p_url in photos:
-                    if p_url not in seen_urls:
-                        seen_urls.add(p_url)
-                        raw_offline_photos.append((p_url, caption))
+                raw_offline_photos.append((primary_photo, caption))
 
     return raw_offline_photos, raw_online_photos
 
@@ -166,7 +171,7 @@ def send_message(text):
     return r.json()
 
 def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
-    """Mendownload foto, membuang thumbnail blur, foto landscape, dan duplikat"""
+    """Mendownload foto, membuang thumbnail blur, dan membuang duplikat"""
     unique_photos = []
     
     for p_url, caption in photo_tuples:
@@ -176,21 +181,13 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
                 img = Image.open(BytesIO(resp.content))
                 w, h = img.size
 
-                # 1. BUANG THUMBNAIL LOW-RES / BLUR
-                if w < 500 or h < 500:
-                    print(f"[SKIP THUMBNAIL] Gambar kecil/blur ({w}x{h}) dibuang.")
+                # Buang thumbnail resolusi kecil
+                if w < 400 or h < 400:
                     continue
 
-                # 2. BUANG FOTO DOKUMENTASI RUANGAN / RESTORAN (Landscape Melebar)
-                # Pamflet kajian sunnah selalu Portrait (tinggi > lebar) atau Square (1:1)
-                if w > h * 1.05:
-                    print(f"[SKIP DOKUMENTASI] Foto landscape ({w}x{h}) dibuang: {caption[:30]}")
-                    continue
-
-                # 3. BUANG DUPLIKAT DENGAN HASH GAMBAR
+                # Buang duplikat dengan sidik jari gambar
                 img_hash = hashlib.md5(resp.content).hexdigest()
                 if img_hash in seen_image_hashes:
-                    print(f"[SKIP DUPLIKAT] Poster duplikat dilewati: {caption[:30]}")
                     continue
                 
                 seen_image_hashes.add(img_hash)
