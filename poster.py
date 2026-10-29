@@ -2,8 +2,7 @@ import os
 import re
 import json
 import urllib.request
-import urllib.error
-import sys
+import requests
 from datetime import datetime, timezone, timedelta
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -81,17 +80,14 @@ def get_dates():
 
 def fetch_source_posters():
     url = f"https://t.me/s/{SOURCE_CHANNEL}"
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
-    )
+    headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
     
     offline_photos = []
     online_photos = []
 
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            html = resp.read().decode("utf-8")
+        r = requests.get(url, headers=headers, timeout=15)
+        html = r.text
     except Exception as e:
         print(f"[ERROR] Gagal membuka sumber {url}: {e}")
         return offline_photos, online_photos
@@ -136,50 +132,73 @@ def fetch_source_posters():
 
 def send_message(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = json.dumps({
+    payload = {
         "chat_id": CHANNEL_ID,
         "text": text,
         "disable_web_page_preview": True
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode())
+    }
+    r = requests.post(url, json=payload, timeout=15)
+    return r.json()
 
 def send_albums(photos, category_name="Offline"):
     if not photos:
+        print(f"[INFO] Tidak ada poster {category_name}.")
         return
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMediaGroup"
     chunks = [photos[i:i + 10] for i in range(0, len(photos), 10)]
 
     for idx, chunk in enumerate(chunks, 1):
-        media_list = [{"type": "photo", "media": p_url} for p_url in chunk]
-        payload = json.dumps({
+        files = {}
+        media = []
+        for i, photo_url in enumerate(chunk):
+            try:
+                # Download gambar ke memory
+                img_resp = requests.get(photo_url, timeout=10)
+                if img_resp.status_code == 200:
+                    field_name = f"photo_{i}"
+                    files[field_name] = (f"{field_name}.jpg", img_resp.content, "image/jpeg")
+                    media.append({"type": "photo", "media": f"attach://{field_name}"})
+            except Exception as dl_err:
+                print(f"[WARN] Gagal download poster: {dl_err}")
+
+        if not media:
+            continue
+
+        data = {
             "chat_id": CHANNEL_ID,
-            "media": media_list
-        }).encode("utf-8")
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+            "media": json.dumps(media)
+        }
+
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                print(f"[SUCCESS] Album {category_name} #{idx} ({len(chunk)} poster) terkirim.")
+            r = requests.post(url, data=data, files=files, timeout=40)
+            if r.status_code == 200:
+                print(f"[SUCCESS] Album {category_name} #{idx} ({len(media)} poster) terkirim.")
+            else:
+                print(f"[ERROR] Telegram API Error: {r.status_code} - {r.text}")
         except Exception as e:
             print(f"[ERROR] Gagal kirim album {category_name} #{idx}: {e}")
 
 def run_daily_job():
-    print(f"=== UPDATE HARIAN JABODETABEK ===")
+    print("=== MEMULAI UPDATE HARIAN KAJIAN JABODETABEK ===")
     masehi, hijri = get_dates()
 
     offline_posters, online_posters = fetch_source_posters()
     print(f"Poster Offline Jabodetabek: {len(offline_posters)}")
     print(f"Poster Online: {len(online_posters)}")
 
+    # 1. Kirim Poster Offline Jabodetabek
     if offline_posters:
+        print("Mengirim album poster offline...")
         send_albums(offline_posters, category_name="Offline Jabodetabek")
 
+    # 2. Kirim Pembatas Kajian Online
     pembatas_text = f"Kajian Online\n{masehi}\n{hijri}"
     send_message(pembatas_text)
 
+    # 3. Kirim Poster Online
     if online_posters:
+        print("Mengirim album poster online...")
         send_albums(online_posters, category_name="Online")
 
     print("=== SELESAI UPDATE HARIAN ===")
