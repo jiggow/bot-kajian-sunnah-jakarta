@@ -2,39 +2,34 @@ import os
 import re
 import json
 import hashlib
+from io import BytesIO
 import requests
+from PIL import Image
 from datetime import datetime, timezone, timedelta
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
 
-# Multi-Sumber Telegram (Jabodetabek Umum + Khusus Bekasi)
 SOURCES = ["jadwalkajianID", "kajiansunnahbekasi"]
 
 WIB = timezone(timedelta(hours=7))
 
 # Filter Wilayah Jabodetabek
 JABODETABEK_REGIONS = [
-    # Jakarta
     "jakarta", "jaksel", "jaktim", "jakbar", "jakpus", "jakut", "dki",
     "tebet", "kuningan", "kebayoran", "blok m", "cempaka putih", "pondok kelapa",
     "ceger", "cilangkap", "rawamangun", "matraman", "pasar minggu", "kalibata",
     "jagakarsa", "mampang", "pancoran", "setiabudi", "tanah abang", "kelapa gading",
     "sunter", "kemayoran", "palmerah", "kebon jeruk", "kembangan", "grogol",
-    # Bogor
     "bogor", "cibinong", "cileungsi", "sentul", "gunung putri", "bojonggede",
     "parung", "sukaraja", "dramaga", "ciawi",
-    # Depok
     "depok", "cinere", "sawangan", "margonda", "cimanggis", "beji", "sukmajaya",
     "cilodong", "tapos", "bojongsari", "citayam",
-    # Tangerang & Tangsel
     "tangerang", "tangsel", "tang-sel", "bsd", "bintaro", "ciputat", "pamulang",
     "serpong", "ciledug", "karawaci", "alam sutera", "gading serpong", "curug",
-    # Bekasi
     "bekasi", "cikarang", "tambun", "cibitung", "pondok gede", "jatiasih",
     "mustika jaya", "rawajitu", "pekayon", "summarecon bekasi", "galaxy",
     "jatibening", "dukuh zamrud", "harapan indah", "kranji", "bintara",
-    # Perbatasan
     "cibubur"
 ]
 
@@ -44,10 +39,6 @@ LUAR_REGIONS = [
     "cilegon", "pandeglang", "lebak", "medan", "padang", "pekanbaru", "palembang",
     "lampung", "aceh", "batam", "makassar", "banjarmasin", "samarinda", "balikpapan",
     "pontianak", "manado", "bali", "denpasar", "lombok", "mataram", "jember", "banyuwangi", "kediri"
-]
-
-NON_PAMFLET_KEYWORDS = [
-    "mbok berek", "ayam goreng", "suasana gedung", "denah lokasi", "tempat parkir"
 ]
 
 def is_jabodetabek(text, source_channel=""):
@@ -133,10 +124,6 @@ def fetch_all_posters():
                 caption = last_caption
 
             caption_lower = caption.lower()
-
-            if any(bad in caption_lower for bad in NON_PAMFLET_KEYWORDS):
-                continue
-
             has_physical_venue = is_jabodetabek(caption, source)
 
             is_purely_online = (
@@ -166,22 +153,32 @@ def send_message(text):
     r = requests.post(url, json=payload, timeout=15)
     return r.json()
 
-def download_and_deduplicate(photo_tuples, seen_image_hashes):
+def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
+    """Mendownload foto, membuang foto dokumentasi ruangan/gedung (landscape), dan membuang duplikat"""
     unique_photos = []
     
     for p_url, caption in photo_tuples:
         try:
             resp = requests.get(p_url, timeout=12)
             if resp.status_code == 200:
+                img = Image.open(BytesIO(resp.content))
+                w, h = img.size
+
+                # Saring keluar foto horizontal/landscape (kamera dokumentasi ruangan/kubah/gedung)
+                if w > h * 1.05:
+                    print(f"[LEWATKAN DOKUMENTASI] Foto melebar ({w}x{h}) dibuang: {caption[:40]}")
+                    continue
+
+                # Cek fingerprint duplikat
                 img_hash = hashlib.md5(resp.content).hexdigest()
                 if img_hash in seen_image_hashes:
-                    print(f"[REDUNDANT SKIP] Poster duplikat dilewati: {caption[:50]}...")
+                    print(f"[REDUNDANT SKIP] Poster duplikat dilewati: {caption[:40]}")
                     continue
                 
                 seen_image_hashes.add(img_hash)
                 unique_photos.append((resp.content, caption))
         except Exception as e:
-            print(f"[WARN] Gagal download poster: {e}")
+            print(f"[WARN] Gagal proses poster: {e}")
 
     return unique_photos
 
@@ -209,33 +206,35 @@ def send_albums_from_bytes(photo_items, category_name="Offline"):
         try:
             r = requests.post(url, data=data, files=files, timeout=45)
             if r.status_code == 200:
-                print(f"[SUCCESS] Album {category_name} #{idx} ({len(media)} poster unik) terkirim.")
+                print(f"[SUCCESS] Album {category_name} #{idx} ({len(media)} poster) terkirim.")
             else:
                 print(f"[ERROR] Telegram API Error: {r.status_code} - {r.text}")
         except Exception as e:
             print(f"[ERROR] Gagal kirim album {category_name} #{idx}: {e}")
 
 def run_daily_job():
-    print("=== MEMULAI UPDATE HARIAN (MULTI-SUMBER + ANTI DUPLIKAT) ===")
+    print("=== MEMULAI UPDATE HARIAN KAJIAN ===")
     masehi, hijri = get_dates()
 
     raw_offline, raw_online = fetch_all_posters()
-    print(f"Total kandidat Offline: {len(raw_offline)} | Online: {len(raw_online)}")
-
     seen_hashes = set()
 
-    # 1. Kirim Offline Jabodetabek + Bekasi
-    unique_offline = download_and_deduplicate(raw_offline, seen_hashes)
-    print(f"Total Offline Unik: {len(unique_offline)}")
+    # 1. KAJIAN OFFLINE
+    unique_offline = download_filter_and_deduplicate(raw_offline, seen_hashes)
+    print(f"Total Poster Offline Terverifikasi: {len(unique_offline)}")
+    
     if unique_offline:
-        send_albums_from_bytes(unique_offline, category_name="Offline Jabodetabek & Bekasi")
+        pembatas_offline = f"Kajian Offline\n{masehi}\n{hijri}"
+        send_message(pembatas_offline)
+        send_albums_from_bytes(unique_offline, category_name="Offline")
 
-    # 2. Kirim Pembatas & Online
-    unique_online = download_and_deduplicate(raw_online, seen_hashes)
-    print(f"Total Online Unik: {len(unique_online)}")
+    # 2. KAJIAN ONLINE
+    unique_online = download_filter_and_deduplicate(raw_online, seen_hashes)
+    print(f"Total Poster Online Terverifikasi: {len(unique_online)}")
+    
     if unique_online:
-        pembatas_text = f"Kajian Online\n{masehi}\n{hijri}"
-        send_message(pembatas_text)
+        pembatas_online = f"Kajian Online\n{masehi}\n{hijri}"
+        send_message(pembatas_online)
         send_albums_from_bytes(unique_online, category_name="Online")
 
     print("=== SELESAI UPDATE HARIAN ===")
