@@ -13,25 +13,31 @@ CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
 
 SOURCES = ["jadwalkajianID"]
 
-MAX_POSTERS = 100  # Kuota hingga 100 poster
+MAX_POSTERS = 200  # Kuota besar: sanggup menampung hingga 200 poster
 WIB = datetime.timezone(datetime.timedelta(hours=7))
 
 JABODETABEK_REGIONS = [
+    # Jakarta
     "jakarta", "jaksel", "jaktim", "jakbar", "jakpus", "jakut", "dki",
     "tebet", "kuningan", "kebayoran", "blok m", "cempaka putih", "pondok kelapa",
     "ceger", "cilangkap", "rawamangun", "matraman", "pasar minggu", "kalibata",
     "jagakarsa", "mampang", "pancoran", "setiabudi", "tanah abang", "kelapa gading",
-    "sunter", "kemayoran", "palmerah", "kebon jeruk", "kembangan", "grogol",
+    "sunter", "kemayoran", "palmerah", "kebon jeruk", "kembangan", "grogol", "krukut",
+    # Bogor & Sekitarnya
     "bogor", "cibinong", "cileungsi", "sentul", "gunung putri", "bojonggede",
-    "parung", "sukaraja", "dramaga", "ciawi",
+    "parung", "sukaraja", "dramaga", "ciawi", "jonggol",
+    # Depok
     "depok", "cinere", "sawangan", "margonda", "cimanggis", "beji", "sukmajaya",
-    "cilodong", "tapos", "bojongsari", "citayam",
+    "cilodong", "tapos", "bojongsari", "citayam", "pekapuran", "sukatani",
+    # Tangerang & Tangsel
     "tangerang", "tangsel", "tang-sel", "bsd", "bintaro", "ciputat", "pamulang",
     "serpong", "ciledug", "karawaci", "alam sutera", "gading serpong", "curug",
+    # Bekasi
     "bekasi", "cikarang", "tambun", "cibitung", "pondok gede", "jatiasih",
     "mustika jaya", "rawajitu", "pekayon", "summarecon bekasi", "galaxy",
-    "jatibening", "dukuh zamrud", "harapan indah", "kranji", "bintara",
-    "cibubur", "jonggol"
+    "jatibening", "dukuh zamrud", "harapan indah", "kranji", "bintara", "jatimulya",
+    # Perbatasan
+    "cibubur", "raffles hills"
 ]
 
 LUAR_REGIONS = [
@@ -43,19 +49,17 @@ LUAR_REGIONS = [
 ]
 
 def is_recent_post(post_time_iso, now):
-    """Mengecek apakah postingan dirilis dalam 24 jam terakhir"""
+    """Mengecek apakah postingan dirilis dalam kurun 36 jam terakhir"""
     if not post_time_iso:
         return True
     try:
         dt = datetime.datetime.fromisoformat(post_time_iso.replace('Z', '+00:00')).astimezone(WIB)
-        # Ambil postingan dalam kurun waktu 24 jam terakhir
         diff_hours = (now - dt).total_seconds() / 3600.0
-        return diff_hours <= 26.0
+        return diff_hours <= 36.0
     except Exception:
         return True
 
 def is_not_past_date(caption, now):
-    """Memastikan teks tidak menyebut tahun atau tanggal kadaluarsa"""
     c = caption.lower()
     for y in range(2020, now.year):
         if re.search(r'\b' + str(y) + r'\b', c):
@@ -127,8 +131,8 @@ def fetch_all_posters(now):
         current_album_caption = ""
         current_album_is_jabo = False
 
-        # Baca mundur hingga 8 halaman
-        for page in range(8):
+        # Baca mundur hingga 15 halaman (mencakup ~300 pesan terakhir)
+        for page in range(15):
             if len(raw_offline_photos) >= MAX_POSTERS:
                 break
 
@@ -154,25 +158,23 @@ def fetch_all_posters(now):
                 time_match = re.search(r'<time datetime=\"([^\"]+)\"', m)
                 post_time_iso = time_match.group(1) if time_match else ""
 
-                # Abaikan postingan yang umurnya lebih dari 24 jam lalu
                 if not is_recent_post(post_time_iso, now):
                     continue
 
-                # Ambil teks keterangan jika ada
                 text_match = re.search(r'<div class=\"tgme_widget_message_text[^\"]*\"[^>]*>(.*?)</div>', m, re.DOTALL)
                 if text_match:
                     clean = re.sub(r'<[^>]+>', ' ', text_match.group(1)).strip()
                     current_album_caption = clean
                     current_album_is_jabo = is_jabodetabek(clean)
                 
-                # Buang jika ini resto / dokumentasi fisik
+                # Buang jika teksnya promosi fisik/resto
                 if any(bad in current_album_caption.lower() for bad in ["ayam goreng", "mbok berek", "tempat parkir"]):
                     continue
 
                 if not is_not_past_date(current_album_caption, now):
                     continue
 
-                # Ambil seluruh foto di postingan / album ini
+                # Ambil semua foto dari album / postingan ini
                 photos = re.findall(r'<a[^>]+class=\"[^\"]*tgme_widget_message_photo_wrap[^\"]*\"[^>]+style=\"background-image:url\(\'([^\']+)\'\)\"', m)
                 if not photos:
                     photos = re.findall(r'background-image:url\(\'(https://cdn\d*\.telesco\.pe/file/[^\']+)\'\)', m)
@@ -192,7 +194,7 @@ def fetch_all_posters(now):
                     elif current_album_is_jabo:
                         raw_offline_photos.append((p_url, current_album_caption))
 
-            # Mundur ke halaman sebelumnya
+            # Mundur ke halaman berikutnya
             post_ids = [int(x) for x in re.findall(r'data-post=\"[^\"]+/(\d+)\"', html)]
             if not post_ids:
                 break
@@ -224,11 +226,10 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
                 img = Image.open(BytesIO(resp.content))
                 w, h = img.size
 
-                # Buang thumbnail kecil
                 if w < 400 or h < 400:
                     continue
 
-                # Buang foto dokumentasi landscape kamera (meja resto, kubah, pintu kaca)
+                # Buang foto dokumentasi landscape kamera
                 if w > h * 1.05:
                     continue
 
@@ -272,18 +273,19 @@ def send_albums_from_bytes(photo_items, category_name="Offline"):
         except Exception as e:
             print(f"[ERROR] Gagal kirim album {category_name} #{idx}: {e}")
 
+        # Jeda 3 detik antar-album
         if idx < len(chunks):
             time.sleep(3)
 
 def run_daily_job():
-    print("=== MEMULAI UPDATE HARIAN KAJIAN (SEDOT SELURUH ALBUM) ===")
+    print("=== MEMULAI UPDATE HARIAN KAJIAN (KAPASITAS HINGGA 200 POSTER) ===")
     now = datetime.datetime.now(WIB)
     masehi, hijri = get_dates()
 
     raw_offline, raw_online = fetch_all_posters(now)
     seen_hashes = set()
 
-    # 1. KAJIAN OFFLINE HARI INI
+    # 1. KAJIAN OFFLINE
     unique_offline = download_filter_and_deduplicate(raw_offline, seen_hashes)
     print(f"Total Poster Offline Terverifikasi: {len(unique_offline)}")
     
@@ -297,7 +299,7 @@ def run_daily_job():
         send_message(pembatas_offline)
         send_albums_from_bytes(unique_offline, category_name="Offline")
 
-    # 2. KAJIAN ONLINE HARI INI
+    # 2. KAJIAN ONLINE
     unique_online = download_filter_and_deduplicate(raw_online, seen_hashes)
     print(f"Total Poster Online Terverifikasi: {len(unique_online)}")
     
