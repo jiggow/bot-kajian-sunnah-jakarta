@@ -10,10 +10,12 @@ import datetime
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
+FB_COOKIES = os.getenv("FB_COOKIES", "")  # Opsional: Cookie sesi FB (c_user & xs)
 
-SOURCES = ["jadwalkajianID"]
+SOURCES_TELEGRAM = ["jadwalkajianID"]
+FB_PROFILE_ID = "61577626051161"
 
-MAX_POSTERS = 200  # Kuota besar: sanggup menampung hingga 200 poster
+MAX_POSTERS = 200  # Menampung hingga 200 poster
 WIB = datetime.timezone(datetime.timedelta(hours=7))
 
 JABODETABEK_REGIONS = [
@@ -49,7 +51,6 @@ LUAR_REGIONS = [
 ]
 
 def is_recent_post(post_time_iso, now):
-    """Mengecek apakah postingan dirilis dalam kurun 36 jam terakhir"""
     if not post_time_iso:
         return True
     try:
@@ -117,23 +118,20 @@ def get_dates():
 
     return masehi_str, hijri_str
 
-def fetch_all_posters(now):
+def fetch_telegram_posters(now, seen_urls):
     headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
-    
-    raw_offline_photos = []
-    raw_online_photos = []
-    seen_urls = set()
+    raw_offline = []
+    raw_online = []
 
-    for source in SOURCES:
+    for source in SOURCES_TELEGRAM:
         url = f"https://t.me/s/{source}"
-        print(f"[INFO] Membaca feed @{source}...")
+        print(f"[INFO] Membaca feed Telegram @{source}...")
 
         current_album_caption = ""
         current_album_is_jabo = False
 
-        # Baca mundur hingga 15 halaman (mencakup ~300 pesan terakhir)
         for page in range(15):
-            if len(raw_offline_photos) >= MAX_POSTERS:
+            if len(raw_offline) >= MAX_POSTERS:
                 break
 
             try:
@@ -152,7 +150,7 @@ def fetch_all_posters(now):
                 break
 
             for m in raw_msgs:
-                if len(raw_offline_photos) >= MAX_POSTERS:
+                if len(raw_offline) >= MAX_POSTERS:
                     break
 
                 time_match = re.search(r'<time datetime=\"([^\"]+)\"', m)
@@ -167,14 +165,12 @@ def fetch_all_posters(now):
                     current_album_caption = clean
                     current_album_is_jabo = is_jabodetabek(clean)
                 
-                # Buang jika teksnya promosi fisik/resto
                 if any(bad in current_album_caption.lower() for bad in ["ayam goreng", "mbok berek", "tempat parkir"]):
                     continue
 
                 if not is_not_past_date(current_album_caption, now):
                     continue
 
-                # Ambil semua foto dari album / postingan ini
                 photos = re.findall(r'<a[^>]+class=\"[^\"]*tgme_widget_message_photo_wrap[^\"]*\"[^>]+style=\"background-image:url\(\'([^\']+)\'\)\"', m)
                 if not photos:
                     photos = re.findall(r'background-image:url\(\'(https://cdn\d*\.telesco\.pe/file/[^\']+)\'\)', m)
@@ -190,11 +186,10 @@ def fetch_all_posters(now):
                     seen_urls.add(p_url)
 
                     if is_online:
-                        raw_online_photos.append((p_url, current_album_caption))
+                        raw_online.append((p_url, current_album_caption))
                     elif current_album_is_jabo:
-                        raw_offline_photos.append((p_url, current_album_caption))
+                        raw_offline.append((p_url, current_album_caption))
 
-            # Mundur ke halaman berikutnya
             post_ids = [int(x) for x in re.findall(r'data-post=\"[^\"]+/(\d+)\"', html)]
             if not post_ids:
                 break
@@ -202,7 +197,38 @@ def fetch_all_posters(now):
             min_id = min(post_ids)
             url = f"https://t.me/s/{source}?before={min_id}"
 
-    return raw_offline_photos, raw_online_photos
+    return raw_offline, raw_online
+
+def fetch_facebook_profile_posters(now, seen_urls):
+    raw_offline = []
+    raw_online = []
+
+    if not FB_COOKIES:
+        return raw_offline, raw_online
+
+    url = f"https://m.facebook.com/profile.php?id={FB_PROFILE_ID}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+        "Cookie": FB_COOKIES
+    }
+
+    try:
+        r = requests.get(url, headers=headers, timeout=20)
+        html = r.text
+        img_urls = re.findall(r'href=\"(/photo\.php\?[^\"]+)\"', html)
+        for link in img_urls:
+            full_img_page = f"https://m.facebook.com{link}"
+            r_img = requests.get(full_img_page, headers=headers, timeout=10)
+            src_match = re.search(r'src=\"(https://scontent[^\"]+)\"', r_img.text)
+            if src_match:
+                p_url = src_match.group(1).replace("&amp;", "&")
+                if p_url not in seen_urls:
+                    seen_urls.add(p_url)
+                    raw_offline.append((p_url, "Kajian Facebook Profile"))
+    except Exception as e:
+        print(f"[ERROR] Gagal membaca Facebook Profile: {e}")
+
+    return raw_offline, raw_online
 
 def send_message(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -215,6 +241,7 @@ def send_message(text):
     return r.json()
 
 def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
+    """Filter deduplikasi menggunakan sidik jari MD5 Hash agar tidak ada poster kembar"""
     unique_photos = []
     
     for p_url, caption in photo_tuples:
@@ -229,12 +256,12 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
                 if w < 400 or h < 400:
                     continue
 
-                # Buang foto dokumentasi landscape kamera
                 if w > h * 1.05:
                     continue
 
                 img_hash = hashlib.md5(resp.content).hexdigest()
                 if img_hash in seen_image_hashes:
+                    print(f"[REDUNDANT SKIP] Poster duplikat dilewati: {caption[:30]}")
                     continue
                 
                 seen_image_hashes.add(img_hash)
@@ -273,23 +300,32 @@ def send_albums_from_bytes(photo_items, category_name="Offline"):
         except Exception as e:
             print(f"[ERROR] Gagal kirim album {category_name} #{idx}: {e}")
 
-        # Jeda 3 detik antar-album
         if idx < len(chunks):
             time.sleep(3)
 
 def run_daily_job():
-    print("=== MEMULAI UPDATE HARIAN KAJIAN (KAPASITAS HINGGA 200 POSTER) ===")
+    print("=== MEMULAI UPDATE HARIAN KAJIAN (TELEGRAM + FACEBOOK + ANTI-DUPLIKAT) ===")
     now = datetime.datetime.now(WIB)
     masehi, hijri = get_dates()
 
-    raw_offline, raw_online = fetch_all_posters(now)
+    seen_urls = set()
     seen_hashes = set()
 
-    # 1. KAJIAN OFFLINE
-    unique_offline = download_filter_and_deduplicate(raw_offline, seen_hashes)
-    print(f"Total Poster Offline Terverifikasi: {len(unique_offline)}")
+    # 1. Sedot dari Telegram
+    tele_offline, tele_online = fetch_telegram_posters(now, seen_urls)
+
+    # 2. Sedot dari Facebook Profile 61577626051161
+    fb_offline, fb_online = fetch_facebook_profile_posters(now, seen_urls)
+
+    all_raw_offline = tele_offline + fb_offline
+    all_raw_online = tele_online + fb_online
+
+    # 3. KAJIAN OFFLINE
+    unique_offline = download_filter_and_deduplicate(all_raw_offline, seen_hashes)
+    print(f"Total Poster Offline Terverifikasi (Bebas Duplikat): {len(unique_offline)}")
     
     if unique_offline:
+        # ATURAN HARI JUMAT
         if now.weekday() == 4:
             judul_offline = "Kajian Offline & Khutbah Jumat"
         else:
@@ -299,9 +335,9 @@ def run_daily_job():
         send_message(pembatas_offline)
         send_albums_from_bytes(unique_offline, category_name="Offline")
 
-    # 2. KAJIAN ONLINE
-    unique_online = download_filter_and_deduplicate(raw_online, seen_hashes)
-    print(f"Total Poster Online Terverifikasi: {len(unique_online)}")
+    # 4. KAJIAN ONLINE
+    unique_online = download_filter_and_deduplicate(all_raw_online, seen_hashes)
+    print(f"Total Poster Online Terverifikasi (Bebas Duplikat): {len(unique_online)}")
     
     if unique_online:
         pembatas_online = f"Kajian Online\n{masehi}\n{hijri}"
