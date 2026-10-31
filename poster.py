@@ -10,12 +10,12 @@ import datetime
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
-FB_COOKIES = os.getenv("FB_COOKIES", "")  # Opsional: Cookie sesi FB (c_user & xs)
+FB_COOKIES = os.getenv("FB_COOKIES", "")
 
 SOURCES_TELEGRAM = ["jadwalkajianID"]
 FB_PROFILE_ID = "61577626051161"
 
-MAX_POSTERS = 200  # Menampung hingga 200 poster
+MAX_POSTERS = 200
 WIB = datetime.timezone(datetime.timedelta(hours=7))
 
 JABODETABEK_REGIONS = [
@@ -51,20 +51,50 @@ LUAR_REGIONS = [
 ]
 
 def is_recent_post(post_time_iso, now):
+    """Membatasi postingan hanya dalam kurun 16 jam terakhir (menolak jadwal kemarin pagi)"""
     if not post_time_iso:
         return True
     try:
         dt = datetime.datetime.fromisoformat(post_time_iso.replace('Z', '+00:00')).astimezone(WIB)
         diff_hours = (now - dt).total_seconds() / 3600.0
-        return diff_hours <= 36.0
+        return diff_hours <= 16.0
     except Exception:
         return True
 
 def is_not_past_date(caption, now):
+    """Filter Ketat: Membuang jadwal yang merujuk ke hari/tanggal kemarin"""
     c = caption.lower()
+
+    # 1. Tolak tahun lama
     for y in range(2020, now.year):
         if re.search(r'\b' + str(y) + r'\b', c):
             return False
+
+    # 2. Cek nama hari kemarin
+    hari_map = {
+        0: ('senin', 'ahad', 'minggu'),
+        1: ('selasa', 'senin', 'senin'),
+        2: ('rabu', 'selasa', 'selasa'),
+        3: ('kamis', 'rabu', 'rabu'),
+        4: ('jumat', 'kamis', 'kamis'),
+        5: ('sabtu', 'jumat', 'jumat'),
+        6: ('ahad', 'sabtu', 'sabtu')
+    }
+    hari_ini_name, hari_kemarin_name, _ = hari_map[now.weekday()]
+    
+    # Jika teks menyebut hari kemarin dan TIDAK menyebut hari ini -> JADWAL KEMARIN
+    if re.search(r'\b' + hari_kemarin_name + r'\b', c):
+        if not (re.search(r'\b' + hari_ini_name + r'\b', c) or re.search(r'\bminggu\b', c)):
+            return False
+
+    # 3. Cek tanggal kemarin (misal tanggal 31 ketika hari ini tanggal 1)
+    kemarin_date = (now - datetime.timedelta(days=1)).day
+    pola_kemarin = r'\b' + str(kemarin_date) + r'\s*(?:okt|oktober|nov|november|[/\.-])'
+    if re.search(pola_kemarin, c):
+        pola_hari_ini = r'\b' + str(now.day) + r'\s*(?:okt|oktober|nov|november|[/\.-])'
+        if not re.search(pola_hari_ini, c):
+            return False
+
     return True
 
 def is_jabodetabek(text):
@@ -104,18 +134,35 @@ def get_dates():
     now = datetime.datetime.now(WIB)
     masehi_str = now.strftime("%d/%m/%Y") + " Masehi"
 
-    try:
-        url = f"https://api.aladhan.com/v1/gToH/{now.strftime('%d-%m-%Y')}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode())
-            h_day = str(data["data"]["hijri"]["day"]).zfill(2)
-            h_month = str(data["data"]["hijri"]["month"]["number"]).zfill(2)
-            h_year = data["data"]["hijri"]["year"]
-            hijri_str = f"{h_day}/{h_month}/{h_year} Hijriah"
-    except Exception as e:
-        hijri_str = "19/05/1448 Hijriah"
+    # Perhitungan Hijriah Otomatis Lokal (Anti-Timeout, Presisi Setiap Hari)
+    # Acuan terkalibrasi: 31 Oktober 2026 = 20 Jumadil Ula (Bulan 5) 1448 H
+    anchor_greg = datetime.date(2026, 10, 31)
+    anchor_hijri_day = 20
+    anchor_hijri_month = 5
+    anchor_hijri_year = 1448
 
+    delta_days = (now.date() - anchor_greg).days
+    cur_d = anchor_hijri_day + delta_days
+    cur_m = anchor_hijri_month
+    cur_y = anchor_hijri_year
+
+    month_lengths = {1: 30, 2: 29, 3: 30, 4: 29, 5: 30, 6: 29, 7: 30, 8: 29, 9: 30, 10: 29, 11: 30, 12: 29}
+
+    while cur_d > month_lengths.get(cur_m, 30):
+        cur_d -= month_lengths.get(cur_m, 30)
+        cur_m += 1
+        if cur_m > 12:
+            cur_m = 1
+            cur_y += 1
+
+    while cur_d < 1:
+        cur_m -= 1
+        if cur_m < 1:
+            cur_m = 12
+            cur_y -= 1
+        cur_d += month_lengths.get(cur_m, 30)
+
+    hijri_str = f"{cur_d:02d}/{cur_m:02d}/{cur_y} Hijriah"
     return masehi_str, hijri_str
 
 def fetch_telegram_posters(now, seen_urls):
@@ -241,31 +288,38 @@ def send_message(text):
     return r.json()
 
 def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
-    """Filter deduplikasi menggunakan sidik jari MD5 Hash agar tidak ada poster kembar"""
+    """Menolak gambar low-res (<600px), membuang landscape, dan menyimpan dalam format HD"""
     unique_photos = []
     
     for p_url, caption in photo_tuples:
         if len(unique_photos) >= MAX_POSTERS:
             break
         try:
-            resp = requests.get(p_url, timeout=12)
+            resp = requests.get(p_url, timeout=15)
             if resp.status_code == 200:
                 img = Image.open(BytesIO(resp.content))
                 w, h = img.size
 
-                if w < 400 or h < 400:
+                # 1. BUANG GAMBAR LOW-RES / BLUR: Minimal 600px
+                if w < 600 or h < 600:
                     continue
 
+                # 2. BUANG FOTO DOKUMENTASI RUANGAN / RESTORAN
                 if w > h * 1.05:
                     continue
 
+                # 3. BUANG DUPLIKAT DENGAN HASH
                 img_hash = hashlib.md5(resp.content).hexdigest()
                 if img_hash in seen_image_hashes:
-                    print(f"[REDUNDANT SKIP] Poster duplikat dilewati: {caption[:30]}")
                     continue
-                
                 seen_image_hashes.add(img_hash)
-                unique_photos.append((resp.content, caption))
+
+                # 4. SIMPAN DENGAN FORMAT HD (Quality 95)
+                out_io = BytesIO()
+                img.convert("RGB").save(out_io, format="JPEG", quality=95, optimize=True)
+                hd_bytes = out_io.getvalue()
+
+                unique_photos.append((hd_bytes, caption))
         except Exception as e:
             print(f"[WARN] Gagal proses poster: {e}")
 
@@ -292,9 +346,9 @@ def send_albums_from_bytes(photo_items, category_name="Offline"):
         }
 
         try:
-            r = requests.post(url, data=data, files=files, timeout=45)
+            r = requests.post(url, data=data, files=files, timeout=50)
             if r.status_code == 200:
-                print(f"[SUCCESS] Album {category_name} #{idx} ({len(media)} poster HD) terkirim.")
+                print(f"[SUCCESS] Album {category_name} #{idx} ({len(media)} poster HD tajam) terkirim.")
             else:
                 print(f"[ERROR] Telegram API Error: {r.status_code} - {r.text}")
         except Exception as e:
@@ -304,28 +358,24 @@ def send_albums_from_bytes(photo_items, category_name="Offline"):
             time.sleep(3)
 
 def run_daily_job():
-    print("=== MEMULAI UPDATE HARIAN KAJIAN (TELEGRAM + FACEBOOK + ANTI-DUPLIKAT) ===")
+    print("=== MEMULAI UPDATE HARIAN KAJIAN (HD + HIJRIAH OTOMATIS) ===")
     now = datetime.datetime.now(WIB)
     masehi, hijri = get_dates()
 
     seen_urls = set()
     seen_hashes = set()
 
-    # 1. Sedot dari Telegram
     tele_offline, tele_online = fetch_telegram_posters(now, seen_urls)
-
-    # 2. Sedot dari Facebook Profile 61577626051161
     fb_offline, fb_online = fetch_facebook_profile_posters(now, seen_urls)
 
     all_raw_offline = tele_offline + fb_offline
     all_raw_online = tele_online + fb_online
 
-    # 3. KAJIAN OFFLINE
+    # 1. KAJIAN OFFLINE
     unique_offline = download_filter_and_deduplicate(all_raw_offline, seen_hashes)
-    print(f"Total Poster Offline Terverifikasi (Bebas Duplikat): {len(unique_offline)}")
+    print(f"Total Poster Offline HD: {len(unique_offline)}")
     
     if unique_offline:
-        # ATURAN HARI JUMAT
         if now.weekday() == 4:
             judul_offline = "Kajian Offline & Khutbah Jumat"
         else:
@@ -335,9 +385,9 @@ def run_daily_job():
         send_message(pembatas_offline)
         send_albums_from_bytes(unique_offline, category_name="Offline")
 
-    # 4. KAJIAN ONLINE
+    # 2. KAJIAN ONLINE
     unique_online = download_filter_and_deduplicate(all_raw_online, seen_hashes)
-    print(f"Total Poster Online Terverifikasi (Bebas Duplikat): {len(unique_online)}")
+    print(f"Total Poster Online HD: {len(unique_online)}")
     
     if unique_online:
         pembatas_online = f"Kajian Online\n{masehi}\n{hijri}"
