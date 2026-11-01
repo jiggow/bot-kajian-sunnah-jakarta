@@ -12,7 +12,8 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
 FB_COOKIES = os.getenv("FB_COOKIES", "")
 
-SOURCES_TELEGRAM = ["jadwalkajianID"]
+# Sumber Telegram Resmi (Jadwal Kajian Umum + ANB Official Ustadz Ammi Nur Baits)
+SOURCES_TELEGRAM = ["jadwalkajianID", "anbofficial"]
 FB_PROFILE_ID = "61577626051161"
 
 MAX_POSTERS = 200
@@ -43,26 +44,52 @@ JABODETABEK_REGIONS = [
 ]
 
 LUAR_REGIONS = [
-    "bandung", "surabaya", "semarang", "yogyakarta", "jogja", "solo", "surakarta",
-    "malang", "cirebon", "tasikmalaya", "garut", "sukabumi", "cianjur", "serang",
-    "cilegon", "pandeglang", "lebak", "medan", "padang", "pekanbaru", "palembang",
-    "lampung", "aceh", "batam", "makassar", "banjarmasin", "samarinda", "balikpapan",
-    "pontianak", "manado", "bali", "denpasar", "lombok", "mataram", "jember", "banyuwangi", "kediri"
+    "bandung", "surabaya", "semarang", "yogyakarta", "jogja", "bantul", "sleman",
+    "kulon progo", "gunungkidul", "klaten", "solo", "surakarta", "malang", "cirebon",
+    "tasikmalaya", "garut", "sukabumi", "cianjur", "serang", "cilegon", "pandeglang",
+    "lebak", "medan", "padang", "pekanbaru", "palembang", "lampung", "aceh", "batam",
+    "makassar", "banjarmasin", "samarinda", "balikpapan", "pontianak", "manado", "bali",
+    "denpasar", "lombok", "mataram", "jember", "banyuwangi", "kediri"
 ]
 
-def is_recent_post(post_time_iso, now):
-    """Membatasi postingan hanya dalam kurun 16 jam terakhir (menolak jadwal kemarin pagi)"""
+def is_recent_post(post_time_iso, caption, now):
+    """
+    Aturan Ketat Waktu Rilis:
+    1. Postingan hari ini (sejak jam 00:00 WIB) -> SELALU LOLOS.
+    2. Postingan kemarin siang/sore (sebelum jam 20:00 WIB) -> 100% PASTI KAJIAN KEMARIN, TOLAK!
+    3. Postingan kemarin malam (jam 20:00 WIB ke atas) -> Lolos jika untuk jadwal subuh/pagi ini.
+    """
     if not post_time_iso:
         return True
     try:
         dt = datetime.datetime.fromisoformat(post_time_iso.replace('Z', '+00:00')).astimezone(WIB)
-        diff_hours = (now - dt).total_seconds() / 3600.0
-        return diff_hours <= 16.0
+        
+        # Jika postingan rilis hari ini
+        if dt.date() == now.date():
+            return True
+
+        # Jika postingan rilis kemarin
+        yesterday_date = now.date() - datetime.timedelta(days=1)
+        if dt.date() == yesterday_date:
+            # Jika teks secara eksplisit menyebutkan hari ini -> Lolos
+            c = caption.lower()
+            hari_names = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', 'sabtu', 'ahad']
+            hari_ini = hari_names[now.weekday()]
+            if hari_ini in c or f" {now.day} " in f" {c} ":
+                return True
+            # Jika tidak menyebut hari ini, HANYA izinkan postingan yang rilis tadi malam (>= jam 20:00 WIB)
+            if dt.hour >= 20:
+                return True
+            # Postingan kemarin siang/sore (jam 12.00 - 19.59) PASTI jadwal kemarin -> TOLAK!
+            return False
+
+        # Lebih dari kemarin -> TOLAK MUTLAK
+        return False
     except Exception:
         return True
 
 def is_not_past_date(caption, now):
-    """Filter Ketat: Membuang jadwal yang merujuk ke hari/tanggal kemarin"""
+    """Filter Ketat Isi Teks: Menolak teks yang menyebut hari kemarin atau tanggal kemarin"""
     c = caption.lower()
 
     # 1. Tolak tahun lama
@@ -80,18 +107,18 @@ def is_not_past_date(caption, now):
         5: ('sabtu', 'jumat', 'jumat'),
         6: ('ahad', 'sabtu', 'sabtu')
     }
-    hari_ini_name, hari_kemarin_name, _ = hari_map[now.weekday()]
+    hari_ini_name, hari_kemarin_1, hari_kemarin_2 = hari_map[now.weekday()]
     
-    # Jika teks menyebut hari kemarin dan TIDAK menyebut hari ini -> JADWAL KEMARIN
-    if re.search(r'\b' + hari_kemarin_name + r'\b', c):
-        if not (re.search(r'\b' + hari_ini_name + r'\b', c) or re.search(r'\bminggu\b', c)):
+    # Jika teks menyebut hari kemarin dan TIDAK menyebut hari ini -> JADWAL KEMARIN!
+    if re.search(r'\b' + hari_kemarin_1 + r'\b', c) or re.search(r'\b' + hari_kemarin_2 + r'\b', c):
+        if not re.search(r'\b' + hari_ini_name + r'\b', c):
             return False
 
-    # 3. Cek tanggal kemarin (misal tanggal 31 ketika hari ini tanggal 1)
+    # 3. Cek tanggal kemarin (misal tanggal 1 ketika hari ini tanggal 2)
     kemarin_date = (now - datetime.timedelta(days=1)).day
-    pola_kemarin = r'\b' + str(kemarin_date) + r'\s*(?:okt|oktober|nov|november|[/\.-])'
+    pola_kemarin = r'\b' + str(kemarin_date) + r'\s*(?:jan|feb|mar|apr|mei|jun|jul|agu|agt|sep|okt|nov|des|[/\.-])'
     if re.search(pola_kemarin, c):
-        pola_hari_ini = r'\b' + str(now.day) + r'\s*(?:okt|oktober|nov|november|[/\.-])'
+        pola_hari_ini = r'\b' + str(now.day) + r'\s*(?:jan|feb|mar|apr|mei|jun|jul|agu|agt|sep|okt|nov|des|[/\.-])'
         if not re.search(pola_hari_ini, c):
             return False
 
@@ -126,7 +153,7 @@ def is_online_kajian(caption):
         "kajian online", "khusus online", "<< online", "online >>",
         "zoom id", "id zoom", "link zoom", "id rapat", "hanya online",
         "live streaming zoom", "halaqah virtual", "virtual adab", "via zoom",
-        "#kajianonline", "meeting id"
+        "#kajianonline", "meeting id", "anb channel"
     ]
     return any(k in c for k in keywords)
 
@@ -134,8 +161,7 @@ def get_dates():
     now = datetime.datetime.now(WIB)
     masehi_str = now.strftime("%d/%m/%Y") + " Masehi"
 
-    # Perhitungan Hijriah Otomatis Lokal (Anti-Timeout, Presisi Setiap Hari)
-    # Acuan terkalibrasi: 31 Oktober 2026 = 20 Jumadil Ula (Bulan 5) 1448 H
+    # Perhitungan Hijriah Otomatis Lokal (Anti-Timeout & Otomatis Bertambah Setiap Hari)
     anchor_greg = datetime.date(2026, 10, 31)
     anchor_hijri_day = 20
     anchor_hijri_month = 5
@@ -203,18 +229,20 @@ def fetch_telegram_posters(now, seen_urls):
                 time_match = re.search(r'<time datetime=\"([^\"]+)\"', m)
                 post_time_iso = time_match.group(1) if time_match else ""
 
-                if not is_recent_post(post_time_iso, now):
-                    continue
-
                 text_match = re.search(r'<div class=\"tgme_widget_message_text[^\"]*\"[^>]*>(.*?)</div>', m, re.DOTALL)
                 if text_match:
                     clean = re.sub(r'<[^>]+>', ' ', text_match.group(1)).strip()
                     current_album_caption = clean
                     current_album_is_jabo = is_jabodetabek(clean)
-                
+
+                # 1. FILTER WAKTU RILIS: Menolak postingan kemarin siang/sore
+                if not is_recent_post(post_time_iso, current_album_caption, now):
+                    continue
+
                 if any(bad in current_album_caption.lower() for bad in ["ayam goreng", "mbok berek", "tempat parkir"]):
                     continue
 
+                # 2. FILTER TEKS: Menolak postingan yang menyebut nama/tanggal kemarin
                 if not is_not_past_date(current_album_caption, now):
                     continue
 
@@ -288,7 +316,7 @@ def send_message(text):
     return r.json()
 
 def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
-    """Menolak gambar low-res (<600px), membuang landscape, dan menyimpan dalam format HD"""
+    """Filter Ketat HD & Anti-Duplikat: Menolak gambar <700px dan mengoptimasi teks tajam"""
     unique_photos = []
     
     for p_url, caption in photo_tuples:
@@ -300,23 +328,24 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
                 img = Image.open(BytesIO(resp.content))
                 w, h = img.size
 
-                # 1. BUANG GAMBAR LOW-RES / BLUR: Minimal 600px
-                if w < 600 or h < 600:
+                # 1. STANDAR RESOLUSI TINGGI (Minimal 700px agar tulisan/nomor kontak tajam di HP)
+                if w < 700 and h < 700:
                     continue
 
-                # 2. BUANG FOTO DOKUMENTASI RUANGAN / RESTORAN
+                # 2. BUANG FOTO DOKUMENTASI RUANGAN / RESTORAN (Landscape Melebar)
                 if w > h * 1.05:
                     continue
 
-                # 3. BUANG DUPLIKAT DENGAN HASH
+                # 3. DEDUPLIKASI SIDIK JARI GAMBAR (MD5 HASH)
                 img_hash = hashlib.md5(resp.content).hexdigest()
                 if img_hash in seen_image_hashes:
+                    print(f"[REDUNDANT SKIP] Poster duplikat dilewati: {caption[:30]}")
                     continue
                 seen_image_hashes.add(img_hash)
 
-                # 4. SIMPAN DENGAN FORMAT HD (Quality 95)
+                # 4. OPTIMASI FORMAT HD DENGAN CHROMA SUBSAMPLING 0 (Teks Arab & font kecil tajam tanpa blur)
                 out_io = BytesIO()
-                img.convert("RGB").save(out_io, format="JPEG", quality=95, optimize=True)
+                img.convert("RGB").save(out_io, format="JPEG", quality=95, subsampling=0, optimize=True)
                 hd_bytes = out_io.getvalue()
 
                 unique_photos.append((hd_bytes, caption))
@@ -354,11 +383,12 @@ def send_albums_from_bytes(photo_items, category_name="Offline"):
         except Exception as e:
             print(f"[ERROR] Gagal kirim album {category_name} #{idx}: {e}")
 
+        # Jeda 3 detik antar-album
         if idx < len(chunks):
             time.sleep(3)
 
 def run_daily_job():
-    print("=== MEMULAI UPDATE HARIAN KAJIAN (HD + HIJRIAH OTOMATIS) ===")
+    print("=== MEMULAI UPDATE HARIAN KAJIAN (ZERO YESTERDAY LEAK + ULTRA HD) ===")
     now = datetime.datetime.now(WIB)
     masehi, hijri = get_dates()
 
@@ -371,11 +401,12 @@ def run_daily_job():
     all_raw_offline = tele_offline + fb_offline
     all_raw_online = tele_online + fb_online
 
-    # 1. KAJIAN OFFLINE
+    # 1. KAJIAN OFFLINE HARI INI
     unique_offline = download_filter_and_deduplicate(all_raw_offline, seen_hashes)
     print(f"Total Poster Offline HD: {len(unique_offline)}")
     
     if unique_offline:
+        # ATURAN HARI JUMAT
         if now.weekday() == 4:
             judul_offline = "Kajian Offline & Khutbah Jumat"
         else:
@@ -385,7 +416,7 @@ def run_daily_job():
         send_message(pembatas_offline)
         send_albums_from_bytes(unique_offline, category_name="Offline")
 
-    # 2. KAJIAN ONLINE
+    # 2. KAJIAN ONLINE HARI INI
     unique_online = download_filter_and_deduplicate(all_raw_online, seen_hashes)
     print(f"Total Poster Online HD: {len(unique_online)}")
     
