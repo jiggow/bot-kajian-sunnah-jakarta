@@ -1,10 +1,7 @@
 name: Daily Kajian Poster
 
 on:
-  schedule:
-    # 22:47 UTC = Jam 05:47 Pagi WIB
-    - cron: '47 22 * * *'
-  workflow_dispatch: # Tombol manual untuk trigger kapan saja lewat web GitHub
+  workflow_dispatch: # Hanya dipicu tepat waktu oleh cron-job.org
 
 jobs:
   daily-post:
