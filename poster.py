@@ -78,7 +78,8 @@ def apply_center_watermark(img):
     total_h = th1 + th2 + line_spacing
     start_y = (h - total_h) // 2
 
-    alpha_text = 51  # 80% transparan (kepekatan 20%)
+    # Transparan 80% (Opasitas 20% - sangat halus & elegan)
+    alpha_text = 51
     alpha_shadow = 30
     shadow_offset = max(2, int(font_size * 0.05))
 
@@ -93,6 +94,87 @@ def apply_center_watermark(img):
 
     watermarked = Image.alpha_composite(base, overlay)
     return watermarked.convert("RGB")
+
+def generate_plain_cover_image(masehi, hijri, now):
+    """Membuat cover pembatas tanggal minimalis polos (1080x1350) 100% otomatis via Pillow"""
+    w, h = 1080, 1350
+    img = Image.new("RGB", (w, h), color=(18, 18, 18))
+    draw = ImageDraw.Draw(img)
+
+    try:
+        font_sub = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 36)
+        font_main = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 66)
+        font_hijri = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 44)
+        font_foot = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 32)
+    except Exception:
+        font_sub = font_main = font_hijri = font_foot = ImageFont.load_default()
+
+    text_sub = "J A D W A L   K A J I A N   S U N N A H"
+    
+    hari_names = ["SENIN", "SELASA", "RABU", "KAMIS", "JUMAT", "SABTU", "AHAD"]
+    hari_ini = hari_names[now.weekday()]
+
+    masehi_clean = masehi.replace(" Masehi", "").strip()
+    parts = masehi_clean.split("/")
+    if len(parts) == 3:
+        bulan_names = ["", "JANUARI", "FEBRUARI", "MARET", "APRIL", "MEI", "JUNI", "JULI", "AGUSTUS", "SEPTEMBER", "OKTOBER", "NOVEMBER", "DESEMBER"]
+        b_idx = int(parts[1])
+        text_main = f"{hari_ini}, {parts[0]} {bulan_names[b_idx]} {parts[2]}"
+    else:
+        text_main = f"{hari_ini}, {masehi_clean}"
+
+    text_hijri = hijri.replace(" Hijriah", " H").strip()
+    text_foot = "@kajian_sunnah_jakarta"
+
+    bbox_sub = draw.textbbox((0, 0), text_sub, font=font_sub)
+    bbox_main = draw.textbbox((0, 0), text_main, font=font_main)
+    bbox_hijri = draw.textbbox((0, 0), text_hijri, font=font_hijri)
+
+    h_sub = bbox_sub[3] - bbox_sub[1]
+    h_main = bbox_main[3] - bbox_main[1]
+    h_hijri = bbox_hijri[3] - bbox_hijri[1]
+
+    spacing1 = 50
+    spacing2 = 40
+    total_h = h_sub + spacing1 + h_main + spacing2 + h_hijri
+    start_y = (h - total_h) // 2
+
+    # Gambar Teks Sub Judul
+    w_sub = bbox_sub[2] - bbox_sub[0]
+    draw.text(((w - w_sub) // 2, start_y), text_sub, font=font_sub, fill=(200, 200, 200))
+
+    # Gambar Teks Tanggal Utama (Putih Bold)
+    w_main = bbox_main[2] - bbox_main[0]
+    draw.text(((w - w_main) // 2, start_y + h_sub + spacing1), text_main, font=font_main, fill=(255, 255, 255))
+
+    # Gambar Teks Hijriah (Emas Hangat)
+    w_hijri = bbox_hijri[2] - bbox_hijri[0]
+    draw.text(((w - w_hijri) // 2, start_y + h_sub + spacing1 + h_main + spacing2), text_hijri, font=font_hijri, fill=(218, 185, 120))
+
+    # Gambar Handle Footer
+    bbox_foot = draw.textbbox((0, 0), text_foot, font=font_foot)
+    w_foot = bbox_foot[2] - bbox_foot[0]
+    draw.text(((w - w_foot) // 2, h - 120), text_foot, font=font_foot, fill=(120, 120, 120))
+
+    out_io = BytesIO()
+    img.save(out_io, format="JPEG", quality=95, subsampling=0, optimize=True)
+    return out_io.getvalue()
+
+def upload_temp_image(img_bytes):
+    """Mengunggah cover tanggal ke hosting aman sementara agar Buffer bisa membaca URL gambarnya"""
+    try:
+        res = requests.post("https://0x0.st", files={"file": ("cover.jpg", img_bytes)}, timeout=15)
+        if res.status_code == 200 and res.text.strip().startswith("http"):
+            return res.text.strip()
+    except Exception:
+        pass
+    try:
+        res = requests.post("https://catbox.moe/user/api.php", data={"reqtype": "fileupload"}, files={"fileToUpload": ("cover.jpg", img_bytes)}, timeout=15)
+        if res.status_code == 200 and res.text.strip().startswith("http"):
+            return res.text.strip()
+    except Exception:
+        pass
+    return None
 
 def is_recent_post(post_time_iso, caption, now):
     """
@@ -341,7 +423,6 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
         return False
         
     try:
-        print("[INFO] Menghubungkan ke Buffer API...")
         prof_resp = requests.get(
             "https://api.bufferapp.com/1/profiles.json",
             params={"access_token": buffer_token},
@@ -376,7 +457,7 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
             timeout=25
         )
         if res.status_code == 200:
-            print("[SUCCESS] Berhasil memposting jadwal kajian ke Instagram via Buffer!")
+            print("[SUCCESS] Berhasil memposting ke Instagram via Buffer!")
             return True
         else:
             print(f"[ERROR] Gagal posting ke Instagram Buffer: {res.status_code} - {res.text}")
@@ -466,7 +547,7 @@ def send_albums_from_bytes(photo_items, category_name="Offline"):
             time.sleep(3)
 
 def run_daily_job():
-    print("=== MEMULAI UPDATE HARIAN KAJIAN (TELEGRAM + INSTAGRAM + ZERO YESTERDAY LEAK) ===")
+    print("=== MEMULAI UPDATE HARIAN KAJIAN (TELEGRAM + INSTAGRAM OPSI B + HD) ===")
     now = datetime.datetime.now(WIB)
     masehi, hijri = get_dates()
 
@@ -502,19 +583,25 @@ def run_daily_job():
         send_message(pembatas_online)
         send_albums_from_bytes(unique_online, category_name="Online")
 
-    # 3. POSTING OTOMATIS KE INSTAGRAM (@kajian_sunnah_jakarta VIA BUFFER)
-    if BUFFER_ACCESS_TOKEN and unique_offline:
-        print("[INFO] Mengirim poster ke Instagram via Buffer...")
-        ig_caption = (
-            f"Bismillah, Jadwal Kajian Sunnah Jabodetabek Hari Ini\n"
-            f"📅 {masehi} | {hijri}\n\n"
-            "Dapatkan jadwal harian lengkap se-Jabodetabek di:\n"
-            "📲 Telegram: t.me/KajianSunnahJakarta\n"
-            "💬 WhatsApp: https://whatsapp.com/channel/0029VantDce89inqachmzE3T\n\n"
-            "#kajiansunnah #kajianjakarta #kajianjabodetabek #infokajian #kajiansunnahjakarta #dakwahsunnah #jakartamengaji"
-        )
-        top_photo_url = unique_offline[0][2]
-        post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, top_photo_url, ig_caption)
+    # 3. POSTING OTOMATIS KE INSTAGRAM (@kajian_sunnah_jakarta) - OPSI B (COVER PENANDA HARI)
+    if BUFFER_ACCESS_TOKEN:
+        print("[INFO] Menyiapkan Cover Tanggal Minimalis untuk Instagram (Opsi B)...")
+        cover_bytes = generate_plain_cover_image(masehi, hijri, now)
+        cover_url = upload_temp_image(cover_bytes)
+
+        if cover_url:
+            ig_caption = (
+                f"Bismillah, Jadwal Kajian Sunnah Jabodetabek Hari Ini\n"
+                f"📅 {masehi} | {hijri}\n\n"
+                "Simak jadwal kajian harian lengkap se-Jabodetabek melalui:\n"
+                "📲 Telegram: t.me/KajianSunnahJakarta\n"
+                "💬 WhatsApp: https://whatsapp.com/channel/0029VantDce89inqachmzE3T\n\n"
+                "#kajiansunnah #kajianjakarta #kajianjabodetabek #infokajian #kajiansunnahjakarta #dakwahsunnah #jakartamengaji"
+            )
+            post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, cover_url, ig_caption)
+        elif unique_offline:
+            top_photo_url = unique_offline[0][2]
+            post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, top_photo_url, "Jadwal Kajian Sunnah Hari Ini")
 
     print("=== SELESAI UPDATE HARIAN ===")
 
