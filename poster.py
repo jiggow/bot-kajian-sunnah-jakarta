@@ -13,7 +13,7 @@ CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
 BUFFER_ACCESS_TOKEN = os.getenv("BUFFER_ACCESS_TOKEN", "")
 FB_COOKIES = os.getenv("FB_COOKIES", "")
 
-# Sumber Telegram Resmi (Jadwal Kajian Umum + ANB Official Ustadz Ammi Nur Baits)
+# Sumber Telegram Resmi
 SOURCES_TELEGRAM = ["jadwalkajianID", "anbofficial"]
 FB_PROFILE_ID = "61577626051161"
 
@@ -53,6 +53,21 @@ LUAR_REGIONS = [
     "denpasar", "lombok", "mataram", "jember", "banyuwangi", "kediri"
 ]
 
+MONTH_NAMES_ID = {
+    1: ["januari", "jan"],
+    2: ["februari", "feb"],
+    3: ["maret", "mar"],
+    4: ["april", "apr"],
+    5: ["mei"],
+    6: ["juni", "jun"],
+    7: ["juli", "jul"],
+    8: ["agustus", "agu", "agt"],
+    9: ["september", "sep"],
+    10: ["oktober", "okt"],
+    11: ["november", "nov"],
+    12: ["desember", "des"]
+}
+
 def apply_center_watermark(img):
     """Menempelkan watermark halus (80% transparan) tepat di tengah poster"""
     base = img.convert("RGBA")
@@ -78,7 +93,6 @@ def apply_center_watermark(img):
     total_h = th1 + th2 + line_spacing
     start_y = (h - total_h) // 2
 
-    # Transparan 80% (Opasitas 20% - sangat halus & elegan)
     alpha_text = 51
     alpha_shadow = 30
     shadow_offset = max(2, int(font_size * 0.05))
@@ -96,7 +110,7 @@ def apply_center_watermark(img):
     return watermarked.convert("RGB")
 
 def generate_plain_cover_image(masehi, hijri, now):
-    """Membuat cover pembatas tanggal minimalis polos (1080x1350) 100% otomatis via Pillow"""
+    """Membuat cover pembatas tanggal minimalis polos (1080x1350) otomatis via Pillow"""
     w, h = 1080, 1350
     img = Image.new("RGB", (w, h), color=(18, 18, 18))
     draw = ImageDraw.Draw(img)
@@ -139,19 +153,15 @@ def generate_plain_cover_image(masehi, hijri, now):
     total_h = h_sub + spacing1 + h_main + spacing2 + h_hijri
     start_y = (h - total_h) // 2
 
-    # Gambar Teks Sub Judul
     w_sub = bbox_sub[2] - bbox_sub[0]
     draw.text(((w - w_sub) // 2, start_y), text_sub, font=font_sub, fill=(200, 200, 200))
 
-    # Gambar Teks Tanggal Utama (Putih Bold)
     w_main = bbox_main[2] - bbox_main[0]
     draw.text(((w - w_main) // 2, start_y + h_sub + spacing1), text_main, font=font_main, fill=(255, 255, 255))
 
-    # Gambar Teks Hijriah (Emas Hangat)
     w_hijri = bbox_hijri[2] - bbox_hijri[0]
     draw.text(((w - w_hijri) // 2, start_y + h_sub + spacing1 + h_main + spacing2), text_hijri, font=font_hijri, fill=(218, 185, 120))
 
-    # Gambar Handle Footer
     bbox_foot = draw.textbbox((0, 0), text_foot, font=font_foot)
     w_foot = bbox_foot[2] - bbox_foot[0]
     draw.text(((w - w_foot) // 2, h - 120), text_foot, font=font_foot, fill=(120, 120, 120))
@@ -161,79 +171,116 @@ def generate_plain_cover_image(masehi, hijri, now):
     return out_io.getvalue()
 
 def upload_temp_image(img_bytes):
-    """Mengunggah cover tanggal ke hosting aman sementara agar Buffer bisa membaca URL gambarnya"""
+    """Mengunggah cover sementara ke public host agar dapat diambil oleh Buffer"""
     try:
-        res = requests.post("https://0x0.st", files={"file": ("cover.jpg", img_bytes)}, timeout=15)
+        res = requests.post(
+            "https://catbox.moe/user/api.php",
+            data={"reqtype": "fileupload"},
+            files={"fileToUpload": ("cover.jpg", img_bytes, "image/jpeg")},
+            timeout=15
+        )
         if res.status_code == 200 and res.text.strip().startswith("http"):
-            return res.text.strip()
+            u = res.text.strip()
+            print(f"[INFO] Upload cover berhasil: {u}")
+            return u
     except Exception:
         pass
+
     try:
-        res = requests.post("https://catbox.moe/user/api.php", data={"reqtype": "fileupload"}, files={"fileToUpload": ("cover.jpg", img_bytes)}, timeout=15)
+        res = requests.post("https://0x0.st", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200 and res.text.strip().startswith("http"):
-            return res.text.strip()
+            u = res.text.strip()
+            print(f"[INFO] Upload cover berhasil via 0x0.st: {u}")
+            return u
     except Exception:
         pass
+
     return None
 
-def is_recent_post(post_time_iso, caption, now):
-    """
-    Aturan Ketat Waktu Rilis:
-    1. Postingan hari ini (sejak jam 00:00 WIB) -> SELALU LOLOS.
-    2. Postingan kemarin siang/sore (sebelum jam 20:00 WIB) -> 100% PASTI KAJIAN KEMARIN, TOLAK!
-    3. Postingan kemarin malam (jam 20:00 WIB ke atas) -> Lolos jika untuk jadwal subuh/pagi ini.
-    """
+def parse_iso_wib(post_time_iso):
     if not post_time_iso:
-        return True
+        return None
     try:
-        dt = datetime.datetime.fromisoformat(post_time_iso.replace('Z', '+00:00')).astimezone(WIB)
-        
-        if dt.date() == now.date():
-            return True
-
-        yesterday_date = now.date() - datetime.timedelta(days=1)
-        if dt.date() == yesterday_date:
-            c = caption.lower()
-            hari_names = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', 'sabtu', 'ahad']
-            hari_ini = hari_names[now.weekday()]
-            if hari_ini in c or f" {now.day} " in f" {c} ":
-                return True
-            if dt.hour >= 20:
-                return True
-            return False
-
-        return False
+        clean_iso = post_time_iso.replace('Z', '+00:00')
+        return datetime.datetime.fromisoformat(clean_iso).astimezone(WIB)
     except Exception:
+        return None
+
+def is_recent_post(post_dt, caption, now):
+    """Hanya izinkan postingan hari ini atau rilis tadi malam (>= 18:00 WIB)"""
+    if not post_dt:
+        return False
+
+    if post_dt.date() == now.date():
         return True
+
+    yesterday_date = now.date() - datetime.timedelta(days=1)
+    if post_dt.date() == yesterday_date:
+        c = caption.lower()
+        hari_names = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', 'sabtu', 'ahad']
+        hari_ini = hari_names[now.weekday()]
+        if hari_ini in c or f" {now.day} " in f" {c} ":
+            return True
+        if post_dt.hour >= 18:
+            return True
+        return False
+
+    return False
 
 def is_not_past_date(caption, now):
-    """Filter Ketat Isi Teks: Menolak teks yang menyebut hari kemarin atau tanggal kemarin"""
+    """Filter ketat: tolak tahun lalu, bulan lalu, atau hari lain"""
     c = caption.lower()
 
+    # 1. Tolak tahun selain tahun ini
     for y in range(2020, now.year):
         if re.search(r'\b' + str(y) + r'\b', c):
             return False
 
-    hari_map = {
-        0: ('senin', 'ahad', 'minggu'),
-        1: ('selasa', 'senin', 'senin'),
-        2: ('rabu', 'selasa', 'selasa'),
-        3: ('kamis', 'rabu', 'rabu'),
-        4: ('jumat', 'kamis', 'kamis'),
-        5: ('sabtu', 'jumat', 'jumat'),
-        6: ('ahad', 'sabtu', 'sabtu')
-    }
-    hari_ini_name, hari_kemarin_1, hari_kemarin_2 = hari_map[now.weekday()]
-    
-    if re.search(r'\b' + hari_kemarin_1 + r'\b', c) or re.search(r'\b' + hari_kemarin_2 + r'\b', c):
-        if not re.search(r'\b' + hari_ini_name + r'\b', c):
-            return False
+    # 2. Tolak nama bulan selain bulan ini
+    current_month = now.month
+    for m_idx, aliases in MONTH_NAMES_ID.items():
+        if m_idx != current_month:
+            for alias in aliases:
+                if re.search(r'\b' + alias + r'\b', c):
+                    has_cur_month = any(re.search(r'\b' + cur_a + r'\b', c) for cur_a in MONTH_NAMES_ID[current_month])
+                    if not has_cur_month:
+                        return False
 
-    kemarin_date = (now - datetime.timedelta(days=1)).day
-    pola_kemarin = r'\b' + str(kemarin_date) + r'\s*(?:jan|feb|mar|apr|mei|jun|jul|agu|agt|sep|okt|nov|des|[/\.-])'
-    if re.search(pola_kemarin, c):
-        pola_hari_ini = r'\b' + str(now.day) + r'\s*(?:jan|feb|mar|apr|mei|jun|jul|agu|agt|sep|okt|nov|des|[/\.-])'
-        if not re.search(pola_hari_ini, c):
+    # 3. Cek nama hari lain dalam sepekan
+    hari_all = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', "jum'at", 'sabtu', 'ahad', 'minggu']
+    hari_ini_idx = now.weekday()
+    if hari_ini_idx == 6:
+        hari_ini_set = {'ahad', 'minggu'}
+    elif hari_ini_idx == 4:
+        hari_ini_set = {'jumat', "jum'at"}
+    else:
+        hari_ini_set = {hari_all[hari_ini_idx]}
+        
+    hari_lain_set = set(hari_all) - hari_ini_set
+
+    mentioned_other_day = any(re.search(r'\b' + h + r'\b', c) for h in hari_lain_set)
+    has_today_day = any(re.search(r'\b' + h + r'\b', c) for h in hari_ini_set)
+
+    if mentioned_other_day and not has_today_day:
+        return False
+
+    if "khutbah jumat" in c and now.weekday() != 4:
+        return False
+
+    # 4. Cek angka tanggal beserta bulan
+    month_regex = r'(?:jan|feb|mar|apr|mei|jun|jul|agu|agt|sep|okt|nov|des|januari|februari|maret|april|juni|juli|agustus|september|oktober|november|desember)'
+    date_matches = re.finditer(r'\b(\d{1,2})\s*(' + month_regex + r')', c)
+    for dm in date_matches:
+        d_val = int(dm.group(1))
+        m_str = dm.group(2)
+        target_m = None
+        for m_num, m_names in MONTH_NAMES_ID.items():
+            if m_str in m_names:
+                target_m = m_num
+                break
+        if target_m and target_m != now.month:
+            return False
+        if d_val != now.day:
             return False
 
     return True
@@ -308,6 +355,7 @@ def fetch_telegram_posters(now, seen_urls):
     headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
     raw_offline = []
     raw_online = []
+    yesterday = now.date() - datetime.timedelta(days=1)
 
     for source in SOURCES_TELEGRAM:
         url = f"https://t.me/s/{source}"
@@ -315,9 +363,12 @@ def fetch_telegram_posters(now, seen_urls):
 
         current_album_caption = ""
         current_album_is_jabo = False
+        current_album_dt = None
+        stop_this_source = False
 
-        for page in range(15):
-            if len(raw_offline) >= MAX_POSTERS:
+        # Maksimal 3 halaman saja (tidak akan pernah menembus ke arsip lama)
+        for page in range(3):
+            if stop_this_source or len(raw_offline) >= MAX_POSTERS:
                 break
 
             try:
@@ -340,7 +391,18 @@ def fetch_telegram_posters(now, seen_urls):
                     break
 
                 time_match = re.search(r'<time datetime=\"([^\"]+)\"', m)
-                post_time_iso = time_match.group(1) if time_match else ""
+                if time_match:
+                    post_dt = parse_iso_wib(time_match.group(1))
+                    if post_dt:
+                        current_album_dt = post_dt
+                else:
+                    post_dt = current_album_dt
+
+                # Jika tanggal rilis sudah lebih tua dari kemarin -> STOP PAGING
+                if post_dt and post_dt.date() < yesterday:
+                    print(f"[INFO] Postingan sudah melewati batas ({post_dt.strftime('%d-%m-%Y')}), stop membaca @{source}.")
+                    stop_this_source = True
+                    break
 
                 text_match = re.search(r'<div class=\"tgme_widget_message_text[^\"]*\"[^>]*>(.*?)</div>', m, re.DOTALL)
                 if text_match:
@@ -348,7 +410,7 @@ def fetch_telegram_posters(now, seen_urls):
                     current_album_caption = clean
                     current_album_is_jabo = is_jabodetabek(clean)
 
-                if not is_recent_post(post_time_iso, current_album_caption, now):
+                if not is_recent_post(post_dt, current_album_caption, now):
                     continue
 
                 if any(bad in current_album_caption.lower() for bad in ["ayam goreng", "mbok berek", "tempat parkir"]):
@@ -417,54 +479,94 @@ def fetch_facebook_profile_posters(now, seen_urls):
     return raw_offline, raw_online
 
 def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
-    """Posting otomatis ke Instagram via Buffer API"""
+    """Posting otomatis ke Instagram via Buffer API (GraphQL & REST Fallback)"""
     if not buffer_token:
         print("[INFO] BUFFER_ACCESS_TOKEN tidak diatur, melewati posting Instagram.")
         return False
-        
+
+    # 1. Coba Buffer GraphQL API Baru (api.buffer.com)
     try:
-        prof_resp = requests.get(
-            "https://api.bufferapp.com/1/profiles.json",
-            params={"access_token": buffer_token},
-            timeout=15
-        )
-        if prof_resp.status_code != 200:
-            print(f"[WARN] Gagal mendapatkan profil Buffer: {prof_resp.status_code} - {prof_resp.text}")
-            return False
-            
-        profiles = prof_resp.json()
-        ig_profile_id = None
-        for p in profiles:
-            if p.get("service") == "instagram":
-                ig_profile_id = p.get("id")
-                print(f"[INFO] Ditemukan akun Instagram di Buffer: @{p.get('formatted_username')} (ID: {ig_profile_id})")
-                break
-                
-        if not ig_profile_id:
-            print("[WARN] Profil Instagram tidak ditemukan di daftar channel Buffer kamu.")
-            return False
-            
-        payload = {
-            "access_token": buffer_token,
-            "profile_ids[]": [ig_profile_id],
-            "text": caption_text,
-            "now": True,
-            "media[photo]": photo_url
+        headers = {
+            "Authorization": f"Bearer {buffer_token}",
+            "Content-Type": "application/json"
         }
-        res = requests.post(
-            "https://api.bufferapp.com/1/updates/create.json",
-            data=payload,
-            timeout=25
-        )
-        if res.status_code == 200:
-            print("[SUCCESS] Berhasil memposting ke Instagram via Buffer!")
-            return True
-        else:
-            print(f"[ERROR] Gagal posting ke Instagram Buffer: {res.status_code} - {res.text}")
-            return False
+        q_acc = "query { account { organizations { id name } } }"
+        r_acc = requests.post("https://api.buffer.com", headers=headers, json={"query": q_acc}, timeout=15)
+        if r_acc.status_code == 200 and "data" in r_acc.json():
+            orgs = r_acc.json().get("data", {}).get("account", {}).get("organizations", [])
+            if orgs:
+                org_id = orgs[0]["id"]
+                q_ch = "query GetChannels($orgId: String!) { channels(input: { organizationId: $orgId }) { id name service } }"
+                r_ch = requests.post("https://api.buffer.com", headers=headers, json={"query": q_ch, "variables": {"orgId": org_id}}, timeout=15)
+                if r_ch.status_code == 200:
+                    channels = r_ch.json().get("data", {}).get("channels", [])
+                    ig_channel_id = None
+                    for ch in channels:
+                        if ch.get("service") == "instagram":
+                            ig_channel_id = ch.get("id")
+                            print(f"[INFO] Ditemukan Channel Instagram: {ch.get('name')} (ID: {ig_channel_id})")
+                            break
+
+                    if ig_channel_id:
+                        m_post = """
+                        mutation CreatePost($input: CreatePostInput!) {
+                          createPost(input: $input) {
+                            ... on PostActionSuccess {
+                              post { id status }
+                            }
+                            ... on MutationError {
+                              message
+                            }
+                          }
+                        }
+                        """
+                        vars_post = {
+                            "input": {
+                                "channelId": ig_channel_id,
+                                "text": caption_text,
+                                "schedulingType": "automatic",
+                                "mode": "shareNow",
+                                "assets": [{"image": {"url": photo_url}}]
+                            }
+                        }
+                        r_post = requests.post("https://api.buffer.com", headers=headers, json={"query": m_post, "variables": vars_post}, timeout=25)
+                        res_data = r_post.json()
+                        if "data" in res_data and res_data["data"].get("createPost", {}).get("post"):
+                            pid = res_data["data"]["createPost"]["post"]["id"]
+                            print(f"[SUCCESS] Berhasil memposting ke Instagram via Buffer! Post ID: {pid}")
+                            return True
+                        elif "message" in res_data.get("data", {}).get("createPost", {}):
+                            print(f"[ERROR] Buffer Error: {res_data['data']['createPost']['message']}")
     except Exception as e:
-        print(f"[ERROR] Buffer exception: {e}")
-        return False
+        print(f"[DEBUG] Buffer GraphQL Exception: {e}")
+
+    # 2. Fallback ke Buffer REST API Lama
+    try:
+        prof_resp = requests.get("https://api.bufferapp.com/1/profiles.json", params={"access_token": buffer_token}, timeout=15)
+        if prof_resp.status_code == 200:
+            profiles = prof_resp.json()
+            ig_profile_id = None
+            for p in profiles:
+                if p.get("service") == "instagram":
+                    ig_profile_id = p.get("id")
+                    break
+
+            if ig_profile_id:
+                payload = {
+                    "access_token": buffer_token,
+                    "profile_ids[]": [ig_profile_id],
+                    "text": caption_text,
+                    "now": True,
+                    "media[photo]": photo_url
+                }
+                res = requests.post("https://api.bufferapp.com/1/updates/create.json", data=payload, timeout=25)
+                if res.status_code == 200:
+                    print("[SUCCESS] Berhasil posting via Buffer REST API!")
+                    return True
+    except Exception as e:
+        print(f"[DEBUG] Buffer REST Exception: {e}")
+
+    return False
 
 def send_message(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
@@ -477,7 +579,6 @@ def send_message(text):
     return r.json()
 
 def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
-    """Menolak gambar low-res (<700px), menempelkan watermark 80% transparan di tengah, dan menyimpan format HD"""
     unique_photos = []
     
     for p_url, caption in photo_tuples:
@@ -497,7 +598,6 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
 
                 img_hash = hashlib.md5(resp.content).hexdigest()
                 if img_hash in seen_image_hashes:
-                    print(f"[REDUNDANT SKIP] Poster duplikat dilewati: {caption[:30]}")
                     continue
                 seen_image_hashes.add(img_hash)
 
@@ -547,7 +647,7 @@ def send_albums_from_bytes(photo_items, category_name="Offline"):
             time.sleep(3)
 
 def run_daily_job():
-    print("=== MEMULAI UPDATE HARIAN KAJIAN (TELEGRAM + INSTAGRAM OPSI B + HD) ===")
+    print("=== MEMULAI UPDATE HARIAN KAJIAN (TELEGRAM + INSTAGRAM OPSI B + ZERO LEAK) ===")
     now = datetime.datetime.now(WIB)
     masehi, hijri = get_dates()
 
@@ -583,7 +683,7 @@ def run_daily_job():
         send_message(pembatas_online)
         send_albums_from_bytes(unique_online, category_name="Online")
 
-    # 3. POSTING OTOMATIS KE INSTAGRAM (@kajian_sunnah_jakarta) - OPSI B (COVER PENANDA HARI)
+    # 3. POSTING OTOMATIS KE INSTAGRAM (@kajian_sunnah_jakarta) - OPSI B
     if BUFFER_ACCESS_TOKEN:
         print("[INFO] Menyiapkan Cover Tanggal Minimalis untuk Instagram (Opsi B)...")
         cover_bytes = generate_plain_cover_image(masehi, hijri, now)
