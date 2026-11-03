@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import html
 import hashlib
 from io import BytesIO
 import requests
@@ -10,10 +11,9 @@ import datetime
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
-BUFFER_ACCESS_TOKEN = os.getenv("BUFFER_ACCESS_TOKEN", "")
+BUFFER_ACCESS_TOKEN = os.getenv("BUFFER_ACCESS_TOKEN", "").strip()
 FB_COOKIES = os.getenv("FB_COOKIES", "")
 
-# Sumber Telegram Resmi
 SOURCES_TELEGRAM = ["jadwalkajianID", "anbofficial"]
 FB_PROFILE_ID = "61577626051161"
 
@@ -69,12 +69,11 @@ MONTH_NAMES_ID = {
 }
 
 def is_map_image(img):
-    """Mendeteksi apakah gambar merupakan screenshot peta / rute Google Maps"""
+    """Mendeteksi screenshot peta jalan Google Maps"""
     try:
         stat = ImageStat.Stat(img.convert('L'))
         mean_val = stat.mean[0]
         std_val = stat.stddev[0]
-        # Peta Google Maps memiliki warna dominan terang (putih/krem > 200) dengan kontras rendah
         if mean_val > 200 and std_val < 45:
             return True
     except Exception:
@@ -82,7 +81,7 @@ def is_map_image(img):
     return False
 
 def apply_center_watermark(img):
-    """Menempelkan watermark halus (80% transparan) tepat di tengah poster"""
+    """Watermark 80% transparan di tengah poster"""
     base = img.convert("RGBA")
     w, h = base.size
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -123,7 +122,7 @@ def apply_center_watermark(img):
     return watermarked.convert("RGB")
 
 def generate_plain_cover_image(masehi, hijri, now):
-    """Membuat cover pembatas tanggal minimalis polos (1080x1350) otomatis via Pillow"""
+    """Cover pembatas tanggal minimalis polos (1080x1350)"""
     w, h = 1080, 1350
     img = Image.new("RGB", (w, h), color=(18, 18, 18))
     draw = ImageDraw.Draw(img)
@@ -184,20 +183,8 @@ def generate_plain_cover_image(masehi, hijri, now):
     return out_io.getvalue()
 
 def upload_temp_image(img_bytes):
-    """Mengunggah cover sementara ke image host agar dapat dibaca oleh Buffer"""
-    # Host 1: tmpfiles.org
-    try:
-        res = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
-        if res.status_code == 200:
-            raw_url = res.json().get("data", {}).get("url")
-            if raw_url:
-                dl_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
-                print(f"[INFO] Upload cover berhasil via tmpfiles: {dl_url}")
-                return dl_url
-    except Exception:
-        pass
-
-    # Host 2: Catbox
+    """Unggah cover sementara ke image host agar dapat dibaca Buffer"""
+    # 1. Catbox
     try:
         res = requests.post(
             "https://catbox.moe/user/api.php",
@@ -209,18 +196,30 @@ def upload_temp_image(img_bytes):
             u = res.text.strip()
             print(f"[INFO] Upload cover berhasil via Catbox: {u}")
             return u
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[DEBUG] Catbox error: {e}")
 
-    # Host 3: 0x0.st
+    # 2. tmpfiles.org
+    try:
+        res = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
+        if res.status_code == 200:
+            raw_url = res.json().get("data", {}).get("url")
+            if raw_url:
+                dl_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+                print(f"[INFO] Upload cover berhasil via tmpfiles: {dl_url}")
+                return dl_url
+    except Exception as e:
+        print(f"[DEBUG] tmpfiles error: {e}")
+
+    # 3. 0x0.st
     try:
         res = requests.post("https://0x0.st", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200 and res.text.strip().startswith("http"):
             u = res.text.strip()
             print(f"[INFO] Upload cover berhasil via 0x0.st: {u}")
             return u
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[DEBUG] 0x0.st error: {e}")
 
     return None
 
@@ -236,7 +235,7 @@ def parse_iso_wib(post_time_iso):
 def is_recent_post(post_dt, caption, now):
     """Hanya izinkan postingan hari ini atau rilis tadi malam (>= 18:00 WIB)"""
     if not post_dt:
-        return False
+        return True
 
     if post_dt.date() == now.date():
         return True
@@ -255,7 +254,6 @@ def is_recent_post(post_dt, caption, now):
     return False
 
 def is_not_past_date(caption, now):
-    """Filter ketat teks caption"""
     c = caption.lower()
 
     # 1. Tolak tahun selain tahun ini
@@ -312,13 +310,16 @@ def is_not_past_date(caption, now):
 
     return True
 
-def is_regional_album_header(caption):
-    """Mendeteksi apakah caption merupakan header album kompilasi wilayah (misal << JAKARTA SELATAN >>)"""
-    return bool(re.search(r'&lt;&lt;\s*(?:jakarta|bogor|depok|tangerang|tangsel|bekasi|cibubur|jonggol|online).*?&gt;&gt;', caption.lower()))
+def is_single_kajian_detail(caption):
+    """Mendeteksi apakah postingan merupakan pengumuman 1 kajian spesifik"""
+    c = caption.lower()
+    indicators = ["ustadz", "ust.", "narasumber", "pemateri", "tema:", "judul:", "kitab:", "masjid", "pukul", "ba'da"]
+    match_count = sum(1 for ind in indicators if ind in c)
+    return match_count >= 2
 
 def is_jabodetabek(text):
     t = text.lower()
-    header_match = re.search(r'&lt;&lt;(.*?)&gt;&gt;', t)
+    header_match = re.search(r'(?:&lt;&lt;|<<)(.*?)(?:&gt;&gt;|>>)', t)
     if header_match:
         h = header_match.group(1)
         if any(j in h for j in JABODETABEK_REGIONS):
@@ -340,12 +341,11 @@ def is_jabodetabek(text):
     return has_jabo
 
 def is_online_kajian(caption):
+    """Mendeteksi apakah kajian dilaksanakan secara online / streaming"""
     c = caption.lower()
     keywords = [
-        "kajian online", "khusus online", "<< online", "online >>",
-        "zoom id", "id zoom", "link zoom", "id rapat", "hanya online",
-        "live streaming zoom", "halaqah virtual", "virtual adab", "via zoom",
-        "#kajianonline", "meeting id", "anb channel"
+        "online", "zoom", "streaming", "virtual", 
+        "youtube", "yt channel", "anb channel", "halaqah", "webinar", "link zoom"
     ]
     return any(k in c for k in keywords)
 
@@ -395,28 +395,28 @@ def fetch_telegram_posters(now, seen_urls):
         current_album_caption = ""
         current_album_is_jabo = False
         current_album_dt = None
-        stop_this_source = False
 
         for page in range(3):
-            if stop_this_source or len(raw_offline) >= MAX_POSTERS:
+            if len(raw_offline) >= MAX_POSTERS:
                 break
 
             try:
                 r = requests.get(url, headers=headers, timeout=15)
-                html = r.text
+                html_content = r.text
             except Exception as e:
                 print(f"[ERROR] Gagal membuka {url}: {e}")
                 break
 
             raw_msgs = re.findall(
                 r'<div class=\"tgme_widget_message_wrap[^\"]*\".*?</div>\s*</div>\s*</div>',
-                html,
+                html_content,
                 re.DOTALL
             )
             if not raw_msgs:
                 break
 
-            for m in raw_msgs:
+            # Baca pesan dari yang terbaru (bawah) ke yang lama (atas)
+            for m in reversed(raw_msgs):
                 if len(raw_offline) >= MAX_POSTERS:
                     break
 
@@ -429,13 +429,11 @@ def fetch_telegram_posters(now, seen_urls):
                     post_dt = current_album_dt
 
                 if post_dt and post_dt.date() < yesterday:
-                    print(f"[INFO] Postingan sudah melewati batas ({post_dt.strftime('%d-%m-%Y')}), stop membaca @{source}.")
-                    stop_this_source = True
-                    break
+                    continue
 
                 text_match = re.search(r'<div class=\"tgme_widget_message_text[^\"]*\"[^>]*>(.*?)</div>', m, re.DOTALL)
                 if text_match:
-                    clean = re.sub(r'<[^>]+>', ' ', text_match.group(1)).strip()
+                    clean = html.unescape(re.sub(r'<[^>]+>', ' ', text_match.group(1))).strip()
                     current_album_caption = clean
                     current_album_is_jabo = is_jabodetabek(clean)
 
@@ -455,11 +453,9 @@ def fetch_telegram_posters(now, seen_urls):
                 if not photos:
                     continue
 
-                # KUNCI FILTER GEDUNG MASJID & PETA:
-                # Jika bukan album kompilasi wilayah, HANYA ambil foto pertama (poster utama).
-                # Foto ke-2, ke-3, dst pada kajian tunggal adalah foto bangunan masjid & peta jalan!
-                is_regional = is_regional_album_header(current_album_caption)
-                if not is_regional and len(photos) > 1:
+                # KAJIAN TUNGGAL: HANYA AMBIL FOTO PERTAMA (POSTER RESMI)
+                # Foto ke-2 dan ke-3 adalah foto fisik masjid & peta rute
+                if is_single_kajian_detail(current_album_caption) and len(photos) > 1:
                     photos = [photos[0]]
 
                 is_online = is_online_kajian(current_album_caption)
@@ -474,7 +470,7 @@ def fetch_telegram_posters(now, seen_urls):
                     elif current_album_is_jabo:
                         raw_offline.append((p_url, current_album_caption))
 
-            post_ids = [int(x) for x in re.findall(r'data-post=\"[^\"]+/(\d+)\"', html)]
+            post_ids = [int(x) for x in re.findall(r'data-post=\"[^\"]+/(\d+)\"', html_content)]
             if not post_ids:
                 break
 
@@ -498,8 +494,8 @@ def fetch_facebook_profile_posters(now, seen_urls):
 
     try:
         r = requests.get(url, headers=headers, timeout=20)
-        html = r.text
-        img_urls = re.findall(r'href=\"(/photo\.php\?[^\"]+)\"', html)
+        html_doc = r.text
+        img_urls = re.findall(r'href=\"(/photo\.php\?[^\"]+)\"', html_doc)
         for link in img_urls:
             full_img_page = f"https://m.facebook.com{link}"
             r_img = requests.get(full_img_page, headers=headers, timeout=10)
@@ -539,6 +535,7 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
             return False
 
         org_id = orgs[0]["id"]
+        print(f"[INFO] Organization Buffer ID: {org_id}")
 
         # 2. Ambil Channel Instagram ID
         q_ch = f"""
@@ -624,7 +621,6 @@ def send_message(text):
     return r.json()
 
 def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
-    """Menolak gambar low-res, non-poster/peta, menempelkan watermark di tengah"""
     unique_photos = []
     
     for p_url, caption in photo_tuples:
@@ -636,15 +632,12 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
                 img = Image.open(BytesIO(resp.content))
                 w, h = img.size
 
-                # Tolak ukuran kecil
                 if w < 700 and h < 700:
                     continue
 
-                # Tolak landscape
                 if w > h * 1.05:
                     continue
 
-                # Tolak gambar peta Google Maps
                 if is_map_image(img):
                     print(f"[FILTER SKIP] Gambar peta Google Maps diabaikan: {caption[:30]}")
                     continue
@@ -742,19 +735,21 @@ def run_daily_job():
         cover_bytes = generate_plain_cover_image(masehi, hijri, now)
         cover_url = upload_temp_image(cover_bytes)
 
+        ig_caption = (
+            f"Bismillah, Jadwal Kajian Sunnah Jabodetabek Hari Ini\n"
+            f"📅 {masehi} | {hijri}\n\n"
+            "Simak jadwal kajian harian lengkap se-Jabodetabek melalui:\n"
+            "📲 Telegram: t.me/KajianSunnahJakarta\n"
+            "💬 WhatsApp: https://whatsapp.com/channel/0029VantDce89inqachmzE3T\n\n"
+            "#kajiansunnah #kajianjakarta #kajianjabodetabek #infokajian #kajiansunnahjakarta #dakwahsunnah #jakartamengaji"
+        )
+
         if cover_url:
-            ig_caption = (
-                f"Bismillah, Jadwal Kajian Sunnah Jabodetabek Hari Ini\n"
-                f"📅 {masehi} | {hijri}\n\n"
-                "Simak jadwal kajian harian lengkap se-Jabodetabek melalui:\n"
-                "📲 Telegram: t.me/KajianSunnahJakarta\n"
-                "💬 WhatsApp: https://whatsapp.com/channel/0029VantDce89inqachmzE3T\n\n"
-                "#kajiansunnah #kajianjakarta #kajianjabodetabek #infokajian #kajiansunnahjakarta #dakwahsunnah #jakartamengaji"
-            )
             post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, cover_url, ig_caption)
         elif unique_offline:
+            print("[INFO] Cover upload gagal, menggunakan poster kajian offline pertama sebagai cadangan...")
             top_photo_url = unique_offline[0][2]
-            post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, top_photo_url, "Jadwal Kajian Sunnah Hari Ini")
+            post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, top_photo_url, ig_caption)
 
     print("=== SELESAI UPDATE HARIAN ===")
 
