@@ -69,7 +69,7 @@ MONTH_NAMES_ID = {
 }
 
 def is_map_image(img):
-    """Mendeteksi screenshot peta jalan Google Maps"""
+    """Mendeteksi apakah gambar adalah tangkapan layar peta Google Maps"""
     try:
         stat = ImageStat.Stat(img.convert('L'))
         mean_val = stat.mean[0]
@@ -81,7 +81,7 @@ def is_map_image(img):
     return False
 
 def apply_center_watermark(img):
-    """Watermark 80% transparan di tengah poster"""
+    """Watermark 80% transparan elegan di tengah poster"""
     base = img.convert("RGBA")
     w, h = base.size
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -183,23 +183,8 @@ def generate_plain_cover_image(masehi, hijri, now):
     return out_io.getvalue()
 
 def upload_temp_image(img_bytes):
-    """Unggah cover sementara ke image host agar dapat dibaca Buffer"""
-    # 1. Catbox
-    try:
-        res = requests.post(
-            "https://catbox.moe/user/api.php",
-            data={"reqtype": "fileupload"},
-            files={"fileToUpload": ("cover.jpg", img_bytes, "image/jpeg")},
-            timeout=15
-        )
-        if res.status_code == 200 and res.text.strip().startswith("http"):
-            u = res.text.strip()
-            print(f"[INFO] Upload cover berhasil via Catbox: {u}")
-            return u
-    except Exception as e:
-        print(f"[DEBUG] Catbox error: {e}")
-
-    # 2. tmpfiles.org
+    """Unggah cover sementara ke image host yang aman dari pemblokiran GitHub Actions"""
+    # Host 1: tmpfiles.org
     try:
         res = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200:
@@ -211,7 +196,17 @@ def upload_temp_image(img_bytes):
     except Exception as e:
         print(f"[DEBUG] tmpfiles error: {e}")
 
-    # 3. 0x0.st
+    # Host 2: envs.sh
+    try:
+        res = requests.post("https://envs.sh", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
+        if res.status_code == 200 and res.text.strip().startswith("http"):
+            u = res.text.strip()
+            print(f"[INFO] Upload cover berhasil via envs.sh: {u}")
+            return u
+    except Exception as e:
+        print(f"[DEBUG] envs.sh error: {e}")
+
+    # Host 3: 0x0.st
     try:
         res = requests.post("https://0x0.st", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200 and res.text.strip().startswith("http"):
@@ -340,14 +335,33 @@ def is_jabodetabek(text):
         
     return has_jabo
 
-def is_online_kajian(caption):
-    """Mendeteksi apakah kajian dilaksanakan secara online / streaming"""
+def classify_kajian_category(caption):
+    """
+    Klasifikasi Ketat Offline vs Online:
+    1. Jika header eksplisit << ONLINE >> -> ONLINE
+    2. Jika tertulis 'khusus online' / 'hanya online' tanpa lokasi masjid Jabodetabek -> ONLINE
+    3. Jika lokasi di Jabodetabek (masjid, daerah) -> MUTLAK OFFLINE (meskipun ada siaran YouTube)
+    4. Jika ada info zoom / webinar tanpa lokasi fisik -> ONLINE
+    """
     c = caption.lower()
-    keywords = [
-        "online", "zoom", "streaming", "virtual", 
-        "youtube", "yt channel", "anb channel", "halaqah", "webinar", "link zoom"
-    ]
-    return any(k in c for k in keywords)
+
+    # 1. Header eksplisit Online
+    if re.search(r'(?:&lt;&lt;|<<)\s*online\s*(?:&gt;&gt;|>>)', c):
+        return "online"
+
+    # 2. Khusus online tanpa alamat masjid
+    if ("khusus online" in c or "hanya online" in c or "zoom meeting" in c) and not is_jabodetabek(caption):
+        return "online"
+
+    # 3. Lokasi Jabodetabek -> MUTLAK OFFLINE
+    if is_jabodetabek(caption):
+        return "offline"
+
+    # 4. Sumber ANB Channel / Zoom tanpa fisik
+    if any(k in c for k in ["zoom id", "meeting id", "anb channel", "halaqah virtual"]):
+        return "online"
+
+    return "ignore"
 
 def get_dates():
     now = datetime.datetime.now(WIB)
@@ -393,7 +407,6 @@ def fetch_telegram_posters(now, seen_urls):
         print(f"[INFO] Membaca feed Telegram @{source}...")
 
         current_album_caption = ""
-        current_album_is_jabo = False
         current_album_dt = None
 
         for page in range(3):
@@ -415,7 +428,6 @@ def fetch_telegram_posters(now, seen_urls):
             if not raw_msgs:
                 break
 
-            # Baca pesan dari yang terbaru (bawah) ke yang lama (atas)
             for m in reversed(raw_msgs):
                 if len(raw_offline) >= MAX_POSTERS:
                     break
@@ -435,7 +447,6 @@ def fetch_telegram_posters(now, seen_urls):
                 if text_match:
                     clean = html.unescape(re.sub(r'<[^>]+>', ' ', text_match.group(1))).strip()
                     current_album_caption = clean
-                    current_album_is_jabo = is_jabodetabek(clean)
 
                 if not is_recent_post(post_dt, current_album_caption, now):
                     continue
@@ -453,22 +464,23 @@ def fetch_telegram_posters(now, seen_urls):
                 if not photos:
                     continue
 
-                # KAJIAN TUNGGAL: HANYA AMBIL FOTO PERTAMA (POSTER RESMI)
-                # Foto ke-2 dan ke-3 adalah foto fisik masjid & peta rute
+                # KAJIAN TUNGGAL: Hanya ambil foto pertama (poster)
+                # Foto fisik masjid & denah peta dibuang
                 if is_single_kajian_detail(current_album_caption) and len(photos) > 1:
                     photos = [photos[0]]
 
-                is_online = is_online_kajian(current_album_caption)
+                # Klasifikasi kategori yang akurat
+                kategori = classify_kajian_category(current_album_caption)
 
                 for p_url in photos:
                     if p_url in seen_urls:
                         continue
                     seen_urls.add(p_url)
 
-                    if is_online:
-                        raw_online.append((p_url, current_album_caption))
-                    elif current_album_is_jabo:
+                    if kategori == "offline":
                         raw_offline.append((p_url, current_album_caption))
+                    elif kategori == "online":
+                        raw_online.append((p_url, current_album_caption))
 
             post_ids = [int(x) for x in re.findall(r'data-post=\"[^\"]+/(\d+)\"', html_content)]
             if not post_ids:
@@ -513,7 +525,7 @@ def fetch_facebook_profile_posters(now, seen_urls):
 def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
     """Posting otomatis ke Instagram via Buffer GraphQL API"""
     if not buffer_token:
-        print("[INFO] BUFFER_ACCESS_TOKEN tidak diatur, melewati posting Instagram.")
+        print("[BUFFER] BUFFER_ACCESS_TOKEN kosong, lewati Instagram.")
         return False
 
     headers = {
@@ -522,45 +534,46 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
     }
 
     try:
-        # 1. Ambil Organization ID
-        q_acc = "query { account { organizations { id name } } }"
+        # Ambil Organization & Channels sekaligus
+        q_acc = """
+        query {
+          account {
+            organizations {
+              id
+              name
+              channels {
+                id
+                name
+                service
+              }
+            }
+          }
+        }
+        """
         r_acc = requests.post("https://api.buffer.com", headers=headers, json={"query": q_acc}, timeout=15)
         if r_acc.status_code != 200 or "data" not in r_acc.json():
-            print(f"[WARN] Gagal mendapatkan akun Buffer: {r_acc.status_code} - {r_acc.text}")
+            print(f"[BUFFER] Gagal mendapatkan channel: {r_acc.status_code} - {r_acc.text}")
             return False
 
         orgs = r_acc.json().get("data", {}).get("account", {}).get("organizations", [])
         if not orgs:
-            print("[WARN] Tidak ditemukan organization di Buffer.")
+            print("[BUFFER] Tidak ditemukan organisasi di akun Buffer.")
             return False
 
-        org_id = orgs[0]["id"]
-        print(f"[INFO] Organization Buffer ID: {org_id}")
-
-        # 2. Ambil Channel Instagram ID
-        q_ch = f"""
-        query {{
-          channels(input: {{ organizationId: "{org_id}" }}) {{
-            id
-            name
-            service
-          }}
-        }}
-        """
-        r_ch = requests.post("https://api.buffer.com", headers=headers, json={"query": q_ch}, timeout=15)
-        channels = r_ch.json().get("data", {}).get("channels", []) if r_ch.status_code == 200 else []
         ig_channel_id = None
-        for ch in channels:
-            if ch.get("service") == "instagram":
-                ig_channel_id = ch.get("id")
-                print(f"[INFO] Ditemukan Channel Instagram: {ch.get('name')} (ID: {ig_channel_id})")
+        for org in orgs:
+            for ch in org.get("channels", []):
+                if ch.get("service") == "instagram":
+                    ig_channel_id = ch.get("id")
+                    print(f"[BUFFER] Channel Instagram ditemukan: {ch.get('name')} (ID: {ig_channel_id})")
+                    break
+            if ig_channel_id:
                 break
 
         if not ig_channel_id:
-            print("[WARN] Channel Instagram tidak ditemukan di organisasi Buffer kamu.")
+            print("[BUFFER] Channel Instagram tidak ditemukan di akun Buffer.")
             return False
 
-        # 3. Buat Postingan Langsung (shareNow)
         escaped_caption = json.dumps(caption_text)
         escaped_photo_url = json.dumps(photo_url)
 
@@ -598,15 +611,15 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
 
         if "data" in res_data and res_data["data"].get("createPost", {}).get("post"):
             pid = res_data["data"]["createPost"]["post"]["id"]
-            print(f"[SUCCESS] Berhasil memposting ke Instagram via Buffer! Post ID: {pid}")
+            print(f"[BUFFER SUCCESS] Berhasil memposting ke Instagram via Buffer! Post ID: {pid}")
             return True
         elif "message" in res_data.get("data", {}).get("createPost", {}):
-            print(f"[ERROR] Buffer MutationError: {res_data['data']['createPost']['message']}")
+            print(f"[BUFFER ERROR] MutationError: {res_data['data']['createPost']['message']}")
         else:
-            print(f"[WARN] Respon Buffer: {res_data}")
+            print(f"[BUFFER WARN] Response: {res_data}")
 
     except Exception as e:
-        print(f"[ERROR] Buffer Exception: {e}")
+        print(f"[BUFFER ERROR] Exception: {e}")
 
     return False
 
@@ -745,10 +758,15 @@ def run_daily_job():
         )
 
         if cover_url:
+            print(f"[INFO] Mengirim cover tanggal ke Instagram Buffer: {cover_url}")
             post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, cover_url, ig_caption)
         elif unique_offline:
             print("[INFO] Cover upload gagal, menggunakan poster kajian offline pertama sebagai cadangan...")
             top_photo_url = unique_offline[0][2]
+            post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, top_photo_url, ig_caption)
+        elif unique_online:
+            print("[INFO] Menggunakan poster kajian online pertama sebagai cadangan...")
+            top_photo_url = unique_online[0][2]
             post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, top_photo_url, ig_caption)
 
     print("=== SELESAI UPDATE HARIAN ===")
