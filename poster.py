@@ -5,7 +5,7 @@ import time
 import hashlib
 from io import BytesIO
 import requests
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageStat
 import datetime
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -67,6 +67,19 @@ MONTH_NAMES_ID = {
     11: ["november", "nov"],
     12: ["desember", "des"]
 }
+
+def is_map_image(img):
+    """Mendeteksi apakah gambar merupakan screenshot peta / rute Google Maps"""
+    try:
+        stat = ImageStat.Stat(img.convert('L'))
+        mean_val = stat.mean[0]
+        std_val = stat.stddev[0]
+        # Peta Google Maps memiliki warna dominan terang (putih/krem > 200) dengan kontras rendah
+        if mean_val > 200 and std_val < 45:
+            return True
+    except Exception:
+        pass
+    return False
 
 def apply_center_watermark(img):
     """Menempelkan watermark halus (80% transparan) tepat di tengah poster"""
@@ -171,7 +184,20 @@ def generate_plain_cover_image(masehi, hijri, now):
     return out_io.getvalue()
 
 def upload_temp_image(img_bytes):
-    """Mengunggah cover sementara ke public host agar dapat diambil oleh Buffer"""
+    """Mengunggah cover sementara ke image host agar dapat dibaca oleh Buffer"""
+    # Host 1: tmpfiles.org
+    try:
+        res = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
+        if res.status_code == 200:
+            raw_url = res.json().get("data", {}).get("url")
+            if raw_url:
+                dl_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+                print(f"[INFO] Upload cover berhasil via tmpfiles: {dl_url}")
+                return dl_url
+    except Exception:
+        pass
+
+    # Host 2: Catbox
     try:
         res = requests.post(
             "https://catbox.moe/user/api.php",
@@ -181,11 +207,12 @@ def upload_temp_image(img_bytes):
         )
         if res.status_code == 200 and res.text.strip().startswith("http"):
             u = res.text.strip()
-            print(f"[INFO] Upload cover berhasil: {u}")
+            print(f"[INFO] Upload cover berhasil via Catbox: {u}")
             return u
     except Exception:
         pass
 
+    # Host 3: 0x0.st
     try:
         res = requests.post("https://0x0.st", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200 and res.text.strip().startswith("http"):
@@ -228,7 +255,7 @@ def is_recent_post(post_dt, caption, now):
     return False
 
 def is_not_past_date(caption, now):
-    """Filter ketat: tolak tahun lalu, bulan lalu, atau hari lain"""
+    """Filter ketat teks caption"""
     c = caption.lower()
 
     # 1. Tolak tahun selain tahun ini
@@ -236,7 +263,7 @@ def is_not_past_date(caption, now):
         if re.search(r'\b' + str(y) + r'\b', c):
             return False
 
-    # 2. Tolak nama bulan selain bulan ini
+    # 2. Tolak bulan selain bulan ini
     current_month = now.month
     for m_idx, aliases in MONTH_NAMES_ID.items():
         if m_idx != current_month:
@@ -246,7 +273,7 @@ def is_not_past_date(caption, now):
                     if not has_cur_month:
                         return False
 
-    # 3. Cek nama hari lain dalam sepekan
+    # 3. Cek hari lain dalam sepekan
     hari_all = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', "jum'at", 'sabtu', 'ahad', 'minggu']
     hari_ini_idx = now.weekday()
     if hari_ini_idx == 6:
@@ -284,6 +311,10 @@ def is_not_past_date(caption, now):
             return False
 
     return True
+
+def is_regional_album_header(caption):
+    """Mendeteksi apakah caption merupakan header album kompilasi wilayah (misal << JAKARTA SELATAN >>)"""
+    return bool(re.search(r'&lt;&lt;\s*(?:jakarta|bogor|depok|tangerang|tangsel|bekasi|cibubur|jonggol|online).*?&gt;&gt;', caption.lower()))
 
 def is_jabodetabek(text):
     t = text.lower()
@@ -366,7 +397,6 @@ def fetch_telegram_posters(now, seen_urls):
         current_album_dt = None
         stop_this_source = False
 
-        # Maksimal 3 halaman saja (tidak akan pernah menembus ke arsip lama)
         for page in range(3):
             if stop_this_source or len(raw_offline) >= MAX_POSTERS:
                 break
@@ -398,7 +428,6 @@ def fetch_telegram_posters(now, seen_urls):
                 else:
                     post_dt = current_album_dt
 
-                # Jika tanggal rilis sudah lebih tua dari kemarin -> STOP PAGING
                 if post_dt and post_dt.date() < yesterday:
                     print(f"[INFO] Postingan sudah melewati batas ({post_dt.strftime('%d-%m-%Y')}), stop membaca @{source}.")
                     stop_this_source = True
@@ -413,7 +442,7 @@ def fetch_telegram_posters(now, seen_urls):
                 if not is_recent_post(post_dt, current_album_caption, now):
                     continue
 
-                if any(bad in current_album_caption.lower() for bad in ["ayam goreng", "mbok berek", "tempat parkir"]):
+                if any(bad in current_album_caption.lower() for bad in ["ayam goreng", "mbok berek", "tempat parkir", "denah lokasi"]):
                     continue
 
                 if not is_not_past_date(current_album_caption, now):
@@ -425,6 +454,13 @@ def fetch_telegram_posters(now, seen_urls):
 
                 if not photos:
                     continue
+
+                # KUNCI FILTER GEDUNG MASJID & PETA:
+                # Jika bukan album kompilasi wilayah, HANYA ambil foto pertama (poster utama).
+                # Foto ke-2, ke-3, dst pada kajian tunggal adalah foto bangunan masjid & peta jalan!
+                is_regional = is_regional_album_header(current_album_caption)
+                if not is_regional and len(photos) > 1:
+                    photos = [photos[0]]
 
                 is_online = is_online_kajian(current_album_caption)
 
@@ -479,92 +515,101 @@ def fetch_facebook_profile_posters(now, seen_urls):
     return raw_offline, raw_online
 
 def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
-    """Posting otomatis ke Instagram via Buffer API (GraphQL & REST Fallback)"""
+    """Posting otomatis ke Instagram via Buffer GraphQL API"""
     if not buffer_token:
         print("[INFO] BUFFER_ACCESS_TOKEN tidak diatur, melewati posting Instagram.")
         return False
 
-    # 1. Coba Buffer GraphQL API Baru (api.buffer.com)
+    headers = {
+        "Authorization": f"Bearer {buffer_token}",
+        "Content-Type": "application/json"
+    }
+
     try:
-        headers = {
-            "Authorization": f"Bearer {buffer_token}",
-            "Content-Type": "application/json"
-        }
+        # 1. Ambil Organization ID
         q_acc = "query { account { organizations { id name } } }"
         r_acc = requests.post("https://api.buffer.com", headers=headers, json={"query": q_acc}, timeout=15)
-        if r_acc.status_code == 200 and "data" in r_acc.json():
-            orgs = r_acc.json().get("data", {}).get("account", {}).get("organizations", [])
-            if orgs:
-                org_id = orgs[0]["id"]
-                q_ch = "query GetChannels($orgId: String!) { channels(input: { organizationId: $orgId }) { id name service } }"
-                r_ch = requests.post("https://api.buffer.com", headers=headers, json={"query": q_ch, "variables": {"orgId": org_id}}, timeout=15)
-                if r_ch.status_code == 200:
-                    channels = r_ch.json().get("data", {}).get("channels", [])
-                    ig_channel_id = None
-                    for ch in channels:
-                        if ch.get("service") == "instagram":
-                            ig_channel_id = ch.get("id")
-                            print(f"[INFO] Ditemukan Channel Instagram: {ch.get('name')} (ID: {ig_channel_id})")
-                            break
+        if r_acc.status_code != 200 or "data" not in r_acc.json():
+            print(f"[WARN] Gagal mendapatkan akun Buffer: {r_acc.status_code} - {r_acc.text}")
+            return False
 
-                    if ig_channel_id:
-                        m_post = """
-                        mutation CreatePost($input: CreatePostInput!) {
-                          createPost(input: $input) {
-                            ... on PostActionSuccess {
-                              post { id status }
-                            }
-                            ... on MutationError {
-                              message
-                            }
-                          }
-                        }
-                        """
-                        vars_post = {
-                            "input": {
-                                "channelId": ig_channel_id,
-                                "text": caption_text,
-                                "schedulingType": "automatic",
-                                "mode": "shareNow",
-                                "assets": [{"image": {"url": photo_url}}]
-                            }
-                        }
-                        r_post = requests.post("https://api.buffer.com", headers=headers, json={"query": m_post, "variables": vars_post}, timeout=25)
-                        res_data = r_post.json()
-                        if "data" in res_data and res_data["data"].get("createPost", {}).get("post"):
-                            pid = res_data["data"]["createPost"]["post"]["id"]
-                            print(f"[SUCCESS] Berhasil memposting ke Instagram via Buffer! Post ID: {pid}")
-                            return True
-                        elif "message" in res_data.get("data", {}).get("createPost", {}):
-                            print(f"[ERROR] Buffer Error: {res_data['data']['createPost']['message']}")
+        orgs = r_acc.json().get("data", {}).get("account", {}).get("organizations", [])
+        if not orgs:
+            print("[WARN] Tidak ditemukan organization di Buffer.")
+            return False
+
+        org_id = orgs[0]["id"]
+
+        # 2. Ambil Channel Instagram ID
+        q_ch = f"""
+        query {{
+          channels(input: {{ organizationId: "{org_id}" }}) {{
+            id
+            name
+            service
+          }}
+        }}
+        """
+        r_ch = requests.post("https://api.buffer.com", headers=headers, json={"query": q_ch}, timeout=15)
+        channels = r_ch.json().get("data", {}).get("channels", []) if r_ch.status_code == 200 else []
+        ig_channel_id = None
+        for ch in channels:
+            if ch.get("service") == "instagram":
+                ig_channel_id = ch.get("id")
+                print(f"[INFO] Ditemukan Channel Instagram: {ch.get('name')} (ID: {ig_channel_id})")
+                break
+
+        if not ig_channel_id:
+            print("[WARN] Channel Instagram tidak ditemukan di organisasi Buffer kamu.")
+            return False
+
+        # 3. Buat Postingan Langsung (shareNow)
+        escaped_caption = json.dumps(caption_text)
+        escaped_photo_url = json.dumps(photo_url)
+
+        m_post = f"""
+        mutation {{
+          createPost(
+            input: {{
+              channelId: "{ig_channel_id}"
+              text: {escaped_caption}
+              schedulingType: automatic
+              mode: shareNow
+              assets: [
+                {{
+                  image: {{
+                    url: {escaped_photo_url}
+                  }}
+                }}
+              ]
+            }}
+          ) {{
+            ... on PostActionSuccess {{
+              post {{
+                id
+                status
+              }}
+            }}
+            ... on MutationError {{
+              message
+            }}
+          }}
+        }}
+        """
+        r_post = requests.post("https://api.buffer.com", headers=headers, json={"query": m_post}, timeout=25)
+        res_data = r_post.json()
+
+        if "data" in res_data and res_data["data"].get("createPost", {}).get("post"):
+            pid = res_data["data"]["createPost"]["post"]["id"]
+            print(f"[SUCCESS] Berhasil memposting ke Instagram via Buffer! Post ID: {pid}")
+            return True
+        elif "message" in res_data.get("data", {}).get("createPost", {}):
+            print(f"[ERROR] Buffer MutationError: {res_data['data']['createPost']['message']}")
+        else:
+            print(f"[WARN] Respon Buffer: {res_data}")
+
     except Exception as e:
-        print(f"[DEBUG] Buffer GraphQL Exception: {e}")
-
-    # 2. Fallback ke Buffer REST API Lama
-    try:
-        prof_resp = requests.get("https://api.bufferapp.com/1/profiles.json", params={"access_token": buffer_token}, timeout=15)
-        if prof_resp.status_code == 200:
-            profiles = prof_resp.json()
-            ig_profile_id = None
-            for p in profiles:
-                if p.get("service") == "instagram":
-                    ig_profile_id = p.get("id")
-                    break
-
-            if ig_profile_id:
-                payload = {
-                    "access_token": buffer_token,
-                    "profile_ids[]": [ig_profile_id],
-                    "text": caption_text,
-                    "now": True,
-                    "media[photo]": photo_url
-                }
-                res = requests.post("https://api.bufferapp.com/1/updates/create.json", data=payload, timeout=25)
-                if res.status_code == 200:
-                    print("[SUCCESS] Berhasil posting via Buffer REST API!")
-                    return True
-    except Exception as e:
-        print(f"[DEBUG] Buffer REST Exception: {e}")
+        print(f"[ERROR] Buffer Exception: {e}")
 
     return False
 
@@ -579,6 +624,7 @@ def send_message(text):
     return r.json()
 
 def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
+    """Menolak gambar low-res, non-poster/peta, menempelkan watermark di tengah"""
     unique_photos = []
     
     for p_url, caption in photo_tuples:
@@ -590,10 +636,17 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
                 img = Image.open(BytesIO(resp.content))
                 w, h = img.size
 
+                # Tolak ukuran kecil
                 if w < 700 and h < 700:
                     continue
 
+                # Tolak landscape
                 if w > h * 1.05:
+                    continue
+
+                # Tolak gambar peta Google Maps
+                if is_map_image(img):
+                    print(f"[FILTER SKIP] Gambar peta Google Maps diabaikan: {caption[:30]}")
                     continue
 
                 img_hash = hashlib.md5(resp.content).hexdigest()
