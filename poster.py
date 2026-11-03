@@ -345,19 +345,15 @@ def classify_kajian_category(caption):
     """
     c = caption.lower()
 
-    # 1. Header eksplisit Online
     if re.search(r'(?:&lt;&lt;|<<)\s*online\s*(?:&gt;&gt;|>>)', c):
         return "online"
 
-    # 2. Khusus online tanpa alamat masjid
     if ("khusus online" in c or "hanya online" in c or "zoom meeting" in c) and not is_jabodetabek(caption):
         return "online"
 
-    # 3. Lokasi Jabodetabek -> MUTLAK OFFLINE
     if is_jabodetabek(caption):
         return "offline"
 
-    # 4. Sumber ANB Channel / Zoom tanpa fisik
     if any(k in c for k in ["zoom id", "meeting id", "anb channel", "halaqah virtual"]):
         return "online"
 
@@ -465,11 +461,9 @@ def fetch_telegram_posters(now, seen_urls):
                     continue
 
                 # KAJIAN TUNGGAL: Hanya ambil foto pertama (poster)
-                # Foto fisik masjid & denah peta dibuang
                 if is_single_kajian_detail(current_album_caption) and len(photos) > 1:
                     photos = [photos[0]]
 
-                # Klasifikasi kategori yang akurat
                 kategori = classify_kajian_category(current_album_caption)
 
                 for p_url in photos:
@@ -523,7 +517,7 @@ def fetch_facebook_profile_posters(now, seen_urls):
     return raw_offline, raw_online
 
 def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
-    """Posting otomatis ke Instagram via Buffer GraphQL API"""
+    """Posting otomatis ke Instagram via Buffer GraphQL API resmi"""
     if not buffer_token:
         print("[BUFFER] BUFFER_ACCESS_TOKEN kosong, lewati Instagram.")
         return False
@@ -534,46 +528,49 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
     }
 
     try:
-        # Ambil Organization & Channels sekaligus
-        q_acc = """
-        query {
-          account {
-            organizations {
-              id
-              name
-              channels {
-                id
-                name
-                service
-              }
-            }
-          }
-        }
-        """
+        # Tahap 1: Dapatkan Organization ID
+        q_acc = "query { account { organizations { id name } } }"
         r_acc = requests.post("https://api.buffer.com", headers=headers, json={"query": q_acc}, timeout=15)
-        if r_acc.status_code != 200 or "data" not in r_acc.json():
-            print(f"[BUFFER] Gagal mendapatkan channel: {r_acc.status_code} - {r_acc.text}")
+        res_acc = r_acc.json()
+        
+        if r_acc.status_code != 200 or not res_acc.get("data") or not res_acc["data"].get("account"):
+            print(f"[BUFFER] Gagal mengambil account Buffer. Respon API: {r_acc.text}")
             return False
 
-        orgs = r_acc.json().get("data", {}).get("account", {}).get("organizations", [])
+        orgs = res_acc["data"]["account"].get("organizations", [])
         if not orgs:
             print("[BUFFER] Tidak ditemukan organisasi di akun Buffer.")
             return False
 
+        org_id = orgs[0]["id"]
+        print(f"[BUFFER] Organization ID ditemukan: {org_id}")
+
+        # Tahap 2: Dapatkan daftar Channel
+        q_ch = f"""
+        query {{
+          channels(input: {{ organizationId: "{org_id}" }}) {{
+            id
+            name
+            service
+          }}
+        }}
+        """
+        r_ch = requests.post("https://api.buffer.com", headers=headers, json={"query": q_ch}, timeout=15)
+        res_ch = r_ch.json()
+        channels = res_ch.get("data", {}).get("channels", []) if res_ch.get("data") else []
+
         ig_channel_id = None
-        for org in orgs:
-            for ch in org.get("channels", []):
-                if ch.get("service") == "instagram":
-                    ig_channel_id = ch.get("id")
-                    print(f"[BUFFER] Channel Instagram ditemukan: {ch.get('name')} (ID: {ig_channel_id})")
-                    break
-            if ig_channel_id:
+        for ch in channels:
+            if ch.get("service") == "instagram":
+                ig_channel_id = ch.get("id")
+                print(f"[BUFFER] Channel Instagram ditemukan: {ch.get('name')} (ID: {ig_channel_id})")
                 break
 
         if not ig_channel_id:
-            print("[BUFFER] Channel Instagram tidak ditemukan di akun Buffer.")
+            print(f"[BUFFER] Channel Instagram tidak ditemukan di organisasi ini. Channels: {channels}")
             return False
 
+        # Tahap 3: Publikasikan postingan langsung
         escaped_caption = json.dumps(caption_text)
         escaped_photo_url = json.dumps(photo_url)
 
@@ -609,11 +606,11 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
         r_post = requests.post("https://api.buffer.com", headers=headers, json={"query": m_post}, timeout=25)
         res_data = r_post.json()
 
-        if "data" in res_data and res_data["data"].get("createPost", {}).get("post"):
+        if res_data.get("data", {}).get("createPost", {}).get("post"):
             pid = res_data["data"]["createPost"]["post"]["id"]
             print(f"[BUFFER SUCCESS] Berhasil memposting ke Instagram via Buffer! Post ID: {pid}")
             return True
-        elif "message" in res_data.get("data", {}).get("createPost", {}):
+        elif res_data.get("data", {}).get("createPost", {}).get("message"):
             print(f"[BUFFER ERROR] MutationError: {res_data['data']['createPost']['message']}")
         else:
             print(f"[BUFFER WARN] Response: {res_data}")
