@@ -14,7 +14,8 @@ CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
 BUFFER_ACCESS_TOKEN = os.getenv("BUFFER_ACCESS_TOKEN", "").strip()
 FB_COOKIES = os.getenv("FB_COOKIES", "")
 
-SOURCES_TELEGRAM = ["jadwalkajianID", "anbofficial"]
+# Sumber Telegram Resmi (Ditambah channel online harian terpercaya)
+SOURCES_TELEGRAM = ["jadwalkajianID", "anbofficial", "firanda_andirja"]
 FB_PROFILE_ID = "61577626051161"
 
 MAX_POSTERS = 200
@@ -69,7 +70,7 @@ MONTH_NAMES_ID = {
 }
 
 def is_map_image(img):
-    """Mendeteksi apakah gambar adalah tangkapan layar peta Google Maps"""
+    """Mendeteksi apakah gambar adalah screenshot peta jalan Google Maps"""
     try:
         stat = ImageStat.Stat(img.convert('L'))
         mean_val = stat.mean[0]
@@ -284,9 +285,6 @@ def is_not_past_date(caption, now):
     if mentioned_other_day and not has_today_day:
         return False
 
-    if "khutbah jumat" in c and now.weekday() != 4:
-        return False
-
     # 4. Cek angka tanggal beserta bulan
     month_regex = r'(?:jan|feb|mar|apr|mei|jun|jul|agu|agt|sep|okt|nov|des|januari|februari|maret|april|juni|juli|agustus|september|oktober|november|desember)'
     date_matches = re.finditer(r'\b(\d{1,2})\s*(' + month_regex + r')', c)
@@ -310,7 +308,7 @@ def is_single_kajian_detail(caption):
     c = caption.lower()
     indicators = ["ustadz", "ust.", "narasumber", "pemateri", "tema:", "judul:", "kitab:", "masjid", "pukul", "ba'da"]
     match_count = sum(1 for ind in indicators if ind in c)
-    return match_count >= 2
+    return match_count >= 1
 
 def is_jabodetabek(text):
     t = text.lower()
@@ -337,24 +335,46 @@ def is_jabodetabek(text):
 
 def classify_kajian_category(caption):
     """
-    Klasifikasi Ketat Offline vs Online:
-    1. Jika header eksplisit << ONLINE >> -> ONLINE
-    2. Jika tertulis 'khusus online' / 'hanya online' tanpa lokasi masjid Jabodetabek -> ONLINE
-    3. Jika lokasi di Jabodetabek (masjid, daerah) -> MUTLAK OFFLINE (meskipun ada siaran YouTube)
-    4. Jika ada info zoom / webinar tanpa lokasi fisik -> ONLINE
+    Klasifikasi Cerdas Offline vs Online:
+    - Jika ada indikator Zoom, Google Meet, Webinar, #kajianonline, atau header << ONLINE >>:
+      Prioritaskan sebagai ONLINE jika tidak ada ajakan hadir langsung di masjid fisik Jabodetabek.
+    - Jika ada lokasi fisik masjid di Jabodetabek:
+      Masuk ke OFFLINE.
     """
     c = caption.lower()
 
+    # 1. Header eksplisit << ONLINE >>
     if re.search(r'(?:&lt;&lt;|<<)\s*online\s*(?:&gt;&gt;|>>)', c):
         return "online"
 
-    if ("khusus online" in c or "hanya online" in c or "zoom meeting" in c) and not is_jabodetabek(caption):
+    # Indikator online komprehensif
+    online_keywords = [
+        "online", "zoom", "google meet", "webinar", "virtual", "#kajianonline",
+        "live zoom", "link zoom", "meeting id", "passcode", "zoom.us", "anb channel"
+    ]
+    has_online = any(k in c for k in online_keywords)
+
+    # Indikator tempat fisik masjid
+    has_physical_masjid = any(m in c for m in [
+        "masjid ", "musholla ", "mushola ", "gedung ", "jl.", "jalan ", "lokasi :", "tempat :"
+    ])
+    has_jabo_region = is_jabodetabek(caption)
+
+    # 2. Jika ada indikator online dan tidak ada alamat masjid fisik: PASTI ONLINE
+    if has_online and not has_physical_masjid:
         return "online"
 
-    if is_jabodetabek(caption):
+    # 3. Jika tertulis 'kajian online' / 'via zoom' secara tegas (meski ada kota asal panitia): ONLINE
+    if any(k in c for k in ["kajian online", "via zoom", "link zoom", "zoom meeting", "google meet"]):
+        if not ("hadir di masjid" in c or "hadirlah di masjid" in c or "datang ke masjid" in c):
+            return "online"
+
+    # 4. Lokasi fisik di Jabodetabek: OFFLINE
+    if has_jabo_region or has_physical_masjid:
         return "offline"
 
-    if any(k in c for k in ["zoom id", "meeting id", "anb channel", "halaqah virtual"]):
+    # 5. Sisa indikator online lainnya: ONLINE
+    if has_online:
         return "online"
 
     return "ignore"
@@ -460,11 +480,11 @@ def fetch_telegram_posters(now, seen_urls):
                 if not photos:
                     continue
 
-                # KAJIAN TUNGGAL: Hanya ambil foto pertama (poster)
+                kategori = classify_kajian_category(current_album_caption)
+
+                # Jika kajian tunggal, ambil foto pertama saja agar dokumentasi tidak ikut
                 if is_single_kajian_detail(current_album_caption) and len(photos) > 1:
                     photos = [photos[0]]
-
-                kategori = classify_kajian_category(current_album_caption)
 
                 for p_url in photos:
                     if p_url in seen_urls:
@@ -528,7 +548,7 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
     }
 
     try:
-        # Tahap 1: Dapatkan Organization ID
+        # Tahap 1: Ambil Organization ID
         q_acc = "query { account { organizations { id name } } }"
         r_acc = requests.post("https://api.buffer.com", headers=headers, json={"query": q_acc}, timeout=15)
         res_acc = r_acc.json()
@@ -545,7 +565,7 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
         org_id = orgs[0]["id"]
         print(f"[BUFFER] Organization ID ditemukan: {org_id}")
 
-        # Tahap 2: Dapatkan daftar Channel
+        # Tahap 2: Ambil daftar Channel
         q_ch = f"""
         query {{
           channels(input: {{ organizationId: "{org_id}" }}) {{
