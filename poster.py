@@ -69,7 +69,7 @@ MONTH_NAMES_ID = {
 }
 
 def is_map_image(img):
-    """Mendeteksi apakah gambar adalah screenshot peta Google Maps"""
+    """Mendeteksi apakah gambar adalah screenshot peta jalan Google Maps"""
     try:
         stat = ImageStat.Stat(img.convert('L'))
         mean_val = stat.mean[0]
@@ -225,7 +225,11 @@ def parse_iso_wib(post_time_iso):
         return None
 
 def is_recent_post(post_dt, caption, now):
-    """Hanya izinkan postingan hari ini atau rilis kemarin sore/malam (>= 15:00 WIB)"""
+    """
+    Aturan Waktu Rilis:
+    1. Postingan hari ini -> LOLOS.
+    2. Postingan kemarin (H-1): Lolos jika dirilis sore/malam (>= 15:00 WIB) atau teks menyebut hari/tanggal hari ini.
+    """
     if not post_dt:
         return True
 
@@ -237,7 +241,9 @@ def is_recent_post(post_dt, caption, now):
         c = caption.lower()
         hari_names = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', 'sabtu', 'ahad']
         hari_ini = hari_names[now.weekday()]
-        if hari_ini in c or f" {now.day} " in f" {c} ":
+        
+        # Cek penyebutan nama hari atau angka tanggal (7 maupun 07)
+        if hari_ini in c or f" {now.day} " in f" {c} " or f" {now.day:02d} " in f" {c} ":
             return True
         if post_dt.hour >= 15:
             return True
@@ -278,23 +284,27 @@ def is_not_past_date(caption, now):
     mentioned_other_day = any(re.search(r'\b' + h + r'\b', c) for h in hari_lain_set)
     has_today_day = any(re.search(r'\b' + h + r'\b', c) for h in hari_ini_set)
 
+    # Hanya tolak jika menyebut hari lain TANPA menyebut hari ini
     if mentioned_other_day and not has_today_day:
         return False
 
     # 4. Cek angka tanggal beserta bulan
+    # Fleksibel untuk seminar akhir pekan (misal 7 - 8 November): Lolos jika tanggal hari ini ada
     month_regex = r'(?:jan|feb|mar|apr|mei|jun|jul|agu|agt|sep|okt|nov|des|januari|februari|maret|april|juni|juli|agustus|september|oktober|november|desember)'
-    date_matches = re.finditer(r'\b(\d{1,2})\s*(' + month_regex + r')', c)
-    for dm in date_matches:
-        d_val = int(dm.group(1))
-        m_str = dm.group(2)
-        target_m = None
-        for m_num, m_names in MONTH_NAMES_ID.items():
-            if m_str in m_names:
-                target_m = m_num
-                break
-        if target_m and target_m != now.month:
-            return False
-        if d_val != now.day:
+    date_matches = list(re.finditer(r'\b(\d{1,2})\s*(' + month_regex + r')', c))
+    
+    if date_matches:
+        days_current_month = []
+        for dm in date_matches:
+            d_val = int(dm.group(1))
+            m_str = dm.group(2)
+            for m_num, m_names in MONTH_NAMES_ID.items():
+                if m_str in m_names and m_num == now.month:
+                    days_current_month.append(d_val)
+                    break
+        
+        # Tolak HANYA jika ada tanggal bulan ini yang tertulis, tapi tanggal hari ini TIDAK tercantum sama sekali
+        if days_current_month and now.day not in days_current_month:
             return False
 
     return True
@@ -326,52 +336,49 @@ def classify_kajian_category(caption):
     """Klasifikasi Cerdas Offline vs Online"""
     c = caption.lower()
 
-    # 1. Header eksplisit << ONLINE >>
     if re.search(r'(?:&lt;&lt;|<<)\s*online\s*(?:&gt;&gt;|>>)', c):
         return "online"
 
-    # Indikator online komprehensif
     online_keywords = [
         "online", "zoom", "google meet", "webinar", "virtual", "#kajianonline",
         "live zoom", "link zoom", "meeting id", "passcode", "zoom.us", "anb channel"
     ]
     has_online = any(k in c for k in online_keywords)
 
-    # Indikator tempat fisik masjid
     has_physical_masjid = any(m in c for m in [
         "masjid ", "musholla ", "mushola ", "gedung ", "jl.", "jalan ", "lokasi :", "tempat :"
     ])
     has_jabo_region = is_jabodetabek(caption)
 
-    # 2. Jika ada indikator online dan tidak ada alamat masjid fisik: PASTI ONLINE
+    # Online tanpa masjid fisik
     if has_online and not has_physical_masjid:
         return "online"
 
-    # 3. Jika tertulis 'kajian online' / 'via zoom' secara tegas: ONLINE
+    # Kajian online via zoom tegas
     if any(k in c for k in ["kajian online", "via zoom", "link zoom", "zoom meeting", "google meet"]):
         if not ("hadir di masjid" in c or "hadirlah di masjid" in c or "datang ke masjid" in c):
             return "online"
 
-    # 4. Lokasi fisik di Jabodetabek: OFFLINE
+    # Lokasi fisik Jabodetabek
     if has_jabo_region or has_physical_masjid:
         return "offline"
 
-    # 5. Sisa indikator online lainnya: ONLINE
     if has_online:
         return "online"
 
     return "ignore"
 
 def get_dates():
-    now = datetime.datetime.now(WIB)
-    masehi_str = now.strftime("%d/%m/%Y") + " Masehi"
+    now_tz = datetime.timezone(datetime.timedelta(hours=7))
+    now_dt = datetime.datetime.now(now_tz)
+    masehi_str = now_dt.strftime("%d/%m/%Y") + " Masehi"
 
     anchor_greg = datetime.date(2026, 10, 31)
     anchor_hijri_day = 20
     anchor_hijri_month = 5
     anchor_hijri_year = 1448
 
-    delta_days = (now.date() - anchor_greg).days
+    delta_days = (now_dt.date() - anchor_greg).days
     cur_d = anchor_hijri_day + delta_days
     cur_m = anchor_hijri_month
     cur_y = anchor_hijri_year
@@ -408,8 +415,8 @@ def fetch_telegram_posters(now, seen_urls):
         current_album_caption = ""
         current_album_dt = None
 
-        # 4 halaman agar mencakup seluruh jadwal akhir pekan
-        for page in range(4):
+        # 6 halaman agar mencakup seluruh arsip rilis massal tadi malam (7 jam lalu)
+        for page in range(6):
             if len(raw_offline) >= MAX_POSTERS:
                 break
 
@@ -428,7 +435,7 @@ def fetch_telegram_posters(now, seen_urls):
             if not raw_msgs:
                 break
 
-            # BACA URUTAN NORMAL (ATAS KE BAWAH) AGAR CAPTION ALBUM MELEKAT KE SELURUH POSTER
+            # BACA SECARA NORMAL (ATAS KE BAWAH) AGAR CAPTION ALBUM DIWARISKAN KE SELURUH POSTER
             for m in raw_msgs:
                 if len(raw_offline) >= MAX_POSTERS:
                     break
@@ -467,6 +474,7 @@ def fetch_telegram_posters(now, seen_urls):
 
                 kategori = classify_kajian_category(current_album_caption)
 
+                # AMBIL SELURUH FOTO DI ALBUM (Jangan dipotong menjadi 1 agar album wilayah tidak terpotong)
                 for p_url in photos:
                     if p_url in seen_urls:
                         continue
@@ -529,7 +537,6 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
     }
 
     try:
-        # Tahap 1: Ambil Organization ID
         q_acc = "query { account { organizations { id name } } }"
         r_acc = requests.post("https://api.buffer.com", headers=headers, json={"query": q_acc}, timeout=15)
         res_acc = r_acc.json()
@@ -544,9 +551,7 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
             return False
 
         org_id = orgs[0]["id"]
-        print(f"[BUFFER] Organization ID ditemukan: {org_id}")
 
-        # Tahap 2: Ambil daftar Channel
         q_ch = f"""
         query {{
           channels(input: {{ organizationId: "{org_id}" }}) {{
@@ -571,7 +576,6 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
             print(f"[BUFFER] Channel Instagram tidak ditemukan di organisasi ini. Channels: {channels}")
             return False
 
-        # Tahap 3: Publikasikan postingan langsung
         escaped_caption = json.dumps(caption_text)
         escaped_photo_url = json.dumps(photo_url)
 
@@ -647,12 +651,11 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
                 if w < 700 and h < 700:
                     continue
 
-                # Tolak foto landscape/melebar (kubah, mimbar, parkiran)
-                # Poster resmi 99% berformat portrait
-                if w > h * 1.02:
+                # Tolak foto landscape melebar (foto mimbar, kubah, parkir)
+                if w > h * 1.05:
                     continue
 
-                # Tolak screenshot Google Maps
+                # Tolak screenshot peta Google Maps
                 if is_map_image(img):
                     print(f"[FILTER SKIP] Gambar peta Google Maps diabaikan: {caption[:30]}")
                     continue
@@ -709,7 +712,8 @@ def send_albums_from_bytes(photo_items, category_name="Offline"):
 
 def run_daily_job():
     print("=== MEMULAI UPDATE HARIAN KAJIAN (TELEGRAM + INSTAGRAM OPSI B + ZERO LEAK) ===")
-    now = datetime.datetime.now(WIB)
+    now_tz = datetime.timezone(datetime.timedelta(hours=7))
+    now = datetime.datetime.now(now_tz)
     masehi, hijri = get_dates()
 
     seen_urls = set()
