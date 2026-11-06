@@ -12,10 +12,8 @@ import datetime
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
 BUFFER_ACCESS_TOKEN = os.getenv("BUFFER_ACCESS_TOKEN", "").strip()
-FB_COOKIES = os.getenv("FB_COOKIES", "").strip()
 
 SOURCES_TELEGRAM = ["jadwalkajianID", "anbofficial", "firanda_andirja"]
-FB_PROFILE_ID = "61577626051161"
 
 MAX_POSTERS = 300
 WIB = datetime.timezone(datetime.timedelta(hours=7))
@@ -202,13 +200,6 @@ def upload_temp_image(img_bytes):
     except Exception:
         pass
 
-    try:
-        res = requests.post("https://0x0.st", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
-        if res.status_code == 200 and res.text.strip().startswith("http"):
-            return res.text.strip()
-    except Exception:
-        pass
-
     return None
 
 def parse_iso_wib(post_time_iso):
@@ -312,7 +303,7 @@ def is_jabodetabek(text):
 def classify_kajian_category(caption):
     c = caption.lower()
 
-    # 1. Tolak mutlak jika menyebut daerah luar Jabodetabek (Bandung, Kediri, Garut, dll)
+    # 1. Tolak mutlak jika menyebut daerah luar Jabodetabek
     if any(l in c for l in LUAR_REGIONS):
         return "ignore"
 
@@ -395,8 +386,9 @@ def fetch_telegram_posters(now, seen_urls):
 
         current_album_caption = ""
         current_album_dt = None
+        last_was_grouped = False
 
-        for page in range(15):
+        for page in range(12):
             if len(raw_offline) >= MAX_POSTERS:
                 break
 
@@ -430,10 +422,24 @@ def fetch_telegram_posters(now, seen_urls):
                 if post_dt and post_dt.date() < yesterday:
                     continue
 
+                is_grouped = "tgme_widget_message_grouped" in m
                 text_match = re.search(r'<div class=\"tgme_widget_message_text[^\"]*\"[^>]*>(.*?)</div>', m, re.DOTALL)
+                
+                # KUNCI RESET CAPTION:
+                # Jika pesan punya teks -> pakai teks tersebut
+                # Jika pesan TIDAK punya teks dan BUKAN satu grup album -> RESET KOSONG!
                 if text_match:
                     clean = html.unescape(re.sub(r'<[^>]+>', ' ', text_match.group(1))).strip()
                     current_album_caption = clean
+                elif not (is_grouped and last_was_grouped):
+                    current_album_caption = ""
+
+                last_was_grouped = is_grouped
+
+                # JIKA TIDAK ADA CAPTION -> JANGAN DIAMBIL!
+                # Ini otomatis membuang foto selimut, foto kubah/rumah, dan foto liar tanpa keterangan
+                if not current_album_caption:
+                    continue
 
                 if not is_recent_post(post_dt, current_album_caption, now):
                     continue
@@ -470,54 +476,6 @@ def fetch_telegram_posters(now, seen_urls):
             min_id = min(post_ids)
             url = f"https://t.me/s/{source}?before={min_id}"
 
-    return raw_offline, raw_online
-
-def fetch_facebook_profile_posters(now, seen_urls):
-    """Menyedot langsung seluruh poster album resolusi tinggi dari Facebook Jadwal Kajian"""
-    raw_offline = []
-    raw_online = []
-
-    if not FB_COOKIES:
-        return raw_offline, raw_online
-
-    print("[INFO] Mengambil poster langsung dari Facebook Page Jadwal Kajian...")
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-        "Cookie": FB_COOKIES
-    }
-
-    fb_urls = [
-        f"https://m.facebook.com/profile.php?id={FB_PROFILE_ID}",
-        f"https://m.facebook.com/profile.php?id={FB_PROFILE_ID}&sk=photos"
-    ]
-
-    for u in fb_urls:
-        try:
-            r = requests.get(u, headers=headers, timeout=20)
-            html_doc = r.text
-
-            fb_photos = re.findall(r'(https://scontent[^\s"\'&]+)', html_doc)
-            for p_url in fb_photos:
-                clean_url = p_url.replace("&amp;", "&")
-                if any(ext in clean_url for ext in [".jpg", ".png", ".jpeg"]) and clean_url not in seen_urls:
-                    if "p50x50" not in clean_url and "s50x50" not in clean_url and "cp0" not in clean_url:
-                        seen_urls.add(clean_url)
-                        raw_offline.append((clean_url, "Kajian Facebook Album"))
-
-            photo_links = re.findall(r'href=\"(/photo\.php\?[^\"]+)\"', html_doc)
-            for link in photo_links[:50]:
-                full_link = f"https://m.facebook.com{link}"
-                r_sub = requests.get(full_link, headers=headers, timeout=10)
-                img_src = re.search(r'src=\"(https://scontent[^\"]+)\"', r_sub.text)
-                if img_src:
-                    hd_url = img_src.group(1).replace("&amp;", "&")
-                    if hd_url not in seen_urls:
-                        seen_urls.add(hd_url)
-                        raw_offline.append((hd_url, "Kajian Facebook Album"))
-        except Exception as e:
-            print(f"[WARN] Facebook fetch error: {e}")
-
-    print(f"[INFO] Berhasil mengambil {len(raw_offline)} poster dari Facebook.")
     return raw_offline, raw_online
 
 def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
@@ -711,13 +669,9 @@ def run_daily_job():
     seen_hashes = set()
 
     tele_offline, tele_online = fetch_telegram_posters(now, seen_urls)
-    fb_offline, fb_online = fetch_facebook_profile_posters(now, seen_urls)
-
-    all_raw_offline = tele_offline + fb_offline
-    all_raw_online = tele_online + fb_online
 
     # 1. KAJIAN OFFLINE HARI INI KE TELEGRAM
-    unique_offline = download_filter_and_deduplicate(all_raw_offline, seen_hashes)
+    unique_offline = download_filter_and_deduplicate(tele_offline, seen_hashes)
     print(f"Total Poster Offline HD: {len(unique_offline)}")
     
     if unique_offline:
@@ -731,7 +685,7 @@ def run_daily_job():
         send_albums_from_bytes(unique_offline, category_name="Offline")
 
     # 2. KAJIAN ONLINE HARI INI KE TELEGRAM
-    unique_online = download_filter_and_deduplicate(all_raw_online, seen_hashes)
+    unique_online = download_filter_and_deduplicate(tele_online, seen_hashes)
     print(f"Total Poster Online HD: {len(unique_online)}")
     
     if unique_online:
