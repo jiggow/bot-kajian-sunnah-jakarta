@@ -4,11 +4,17 @@ import json
 import time
 import html
 import hashlib
+import datetime
 from io import BytesIO
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageStat
-import datetime
 
+# =====================================================================
+# KONFIGURASI
+# =====================================================================
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
 BUFFER_ACCESS_TOKEN = os.getenv("BUFFER_ACCESS_TOKEN", "").strip()
@@ -16,9 +22,19 @@ BUFFER_ACCESS_TOKEN = os.getenv("BUFFER_ACCESS_TOKEN", "").strip()
 SOURCES_TELEGRAM = ["jadwalkajianID", "anbofficial", "firanda_andirja"]
 
 MAX_POSTERS = 300
+MAX_PAGES_PER_SOURCE = 40        # batas halaman t.me/s per sumber
+DATE_LOOKBACK_DAYS = 5           # poster yg caption-nya menyebut TANGGAL HARI INI boleh diposting s/d N hari sebelumnya
+WEEKDAY_LOOKBACK_DAYS = 3        # caption yg hanya menyebut NAMA HARI ini (tanpa tanggal)
+ACCEPT_UNKNOWN_REGION = True     # caption ada masjid/jalan tapi tanpa nama kota -> dianggap offline (set False kalau mau ketat)
+DOWNLOAD_WORKERS = 8
+MIN_SIDE = 500                   # gambar ditolak jika KEDUA sisi < MIN_SIDE
+MAX_ASPECT = 2.0                 # lebar/tinggi > ini dianggap banner (16:9 = 1.78 tetap lolos)
+DHASH_MAX_DIST = 4               # dari 256 bit; hanya membuang duplikat yang nyaris identik
+
 WIB = datetime.timezone(datetime.timedelta(hours=7))
 
 JABODETABEK_REGIONS = [
+    "jabodetabek",
     # Jakarta
     "jakarta", "jaksel", "jaktim", "jakbar", "jakpus", "jakut", "dki",
     "tebet", "kuningan", "kebayoran", "blok m", "cempaka putih", "pondok kelapa",
@@ -28,20 +44,26 @@ JABODETABEK_REGIONS = [
     "buncit", "pejaten", "condet", "meruya", "srengseng", "cipete", "gandaria",
     "cilandak", "ragunan", "kemang", "senopati", "menteng", "salemba", "pluit", "ancol",
     "cipinang", "klender", "duren sawit", "pulogadung", "jatinegara", "cakung",
+    "lebak bulus", "fatmawati", "pondok indah", "pondok labu", "cipayung", "ciracas",
+    "kramat jati", "joglo", "sudirman", "thamrin", "gambir", "cawang", "kampung melayu",
+    "lenteng agung", "tanjung priok", "cengkareng", "kalideres", "tambora", "senen",
+    "cikini", "duren tiga", "kebayoran lama", "kebayoran baru", "pesanggrahan",
     # Bogor & Sekitarnya
     "bogor", "cibinong", "cileungsi", "sentul", "gunung putri", "bojonggede",
     "parung", "sukaraja", "dramaga", "ciawi", "jonggol", "tegal gundil", "ciomas",
+    "citeureup", "babakan madang",
     # Depok
     "depok", "cinere", "sawangan", "margonda", "cimanggis", "beji", "sukmajaya",
     "cilodong", "tapos", "bojongsari", "citayam", "pekapuran", "sukatani", "limo",
     # Tangerang & Tangsel
     "tangerang", "tangsel", "tang-sel", "bsd", "bintaro", "ciputat", "pamulang",
     "serpong", "ciledug", "karawaci", "alam sutera", "gading serpong", "curug",
-    "cisauk", "legok", "pagedangan", "kelapa dua",
+    "cisauk", "legok", "pagedangan", "kelapa dua", "pondok aren",
     # Bekasi
     "bekasi", "cikarang", "tambun", "cibitung", "pondok gede", "jatiasih",
     "mustika jaya", "rawajitu", "pekayon", "summarecon bekasi", "galaxy",
     "jatibening", "dukuh zamrud", "harapan indah", "kranji", "bintara", "jatimulya",
+    "kedaung",
     # Perbatasan
     "cibubur", "raffles hills"
 ]
@@ -55,6 +77,21 @@ LUAR_REGIONS = [
     "denpasar", "lombok", "mataram", "jember", "banyuwangi", "kediri", "cimahi",
     "purbalingga", "boyolali", "karanganyar", "jawa timur", "jatim", "jawa tengah", "jateng"
 ]
+
+# frasa yang mengandung kata di LUAR_REGIONS tapi sebenarnya Jakarta
+LUAR_SAFE_PHRASES = ["lebak bulus", "medan merdeka"]
+
+ONLINE_KEYWORDS = [
+    "online", "zoom", "google meet", "webinar", "virtual", "#kajianonline",
+    "live zoom", "link zoom", "meeting id", "passcode", "zoom.us", "anb channel"
+]
+STRICT_ONLINE_KEYWORDS = ["kajian online", "via zoom", "link zoom", "zoom meeting", "google meet"]
+PHYSICAL_MARKERS = [
+    "masjid ", "musholla ", "mushola ", "mushalla ", "gedung ", "jl.", "jalan ",
+    "lokasi :", "lokasi:", "tempat :", "tempat:", "alamat", "ponpes", "pondok pesantren",
+    "markaz ", "islamic center", "aula "
+]
+BAD_KEYWORDS = ["ayam goreng", "mbok berek", "tempat parkir", "denah lokasi"]
 
 MONTH_NAMES_ID = {
     1: ["januari", "jan"],
@@ -71,16 +108,75 @@ MONTH_NAMES_ID = {
     12: ["desember", "des"]
 }
 
+# =====================================================================
+# REGEX & HELPER TEKS
+# =====================================================================
+def _compile_terms(terms):
+    ordered = sorted(set(terms), key=len, reverse=True)
+    return re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(t) for t in ordered) + r")(?![a-z0-9])")
+
+# word-boundary: "bali" tidak lagi cocok dengan "mubaligh", "serang" tidak cocok dengan "serangan", dst.
+JABO_RE = _compile_terms(JABODETABEK_REGIONS)
+LUAR_RE = _compile_terms(LUAR_REGIONS)
+
+MONTH_TOKENS = {}
+FULL_MONTHS = {}
+for _num, _names in MONTH_NAMES_ID.items():
+    for _n in _names:
+        MONTH_TOKENS[_n] = _num
+    FULL_MONTHS[_names[0]] = _num
+MONTH_RE = "(?:" + "|".join(sorted(MONTH_TOKENS, key=len, reverse=True)) + ")"
+
+DAY_LIST = r"\d{1,2}(?:\s*(?:-|–|—|&|,|/|s/d|s\.d\.?|sd|dan|sampai|hingga)\s*\d{1,2})*"
+DATE_RE = re.compile(r"(?<![\d.:/])(" + DAY_LIST + r")\s*(" + MONTH_RE + r")(?![a-z])(?:\s*(\d{4}))?")
+NUMERIC_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})[/.\-](\d{1,2})[/.\-](20\d{2})(?!\d)")
+HEADER_RE = re.compile(r"<<\s*(.*?)\s*>>")
+
+HARI_RE = {
+    0: re.compile(r"(?<![a-z])senin(?![a-z])"),
+    1: re.compile(r"(?<![a-z])selasa(?![a-z])"),
+    2: re.compile(r"(?<![a-z])rabu(?![a-z])"),
+    3: re.compile(r"(?<![a-z])kamis(?![a-z])"),
+    4: re.compile(r"(?<![a-z])jum['`]?at(?![a-z])"),
+    5: re.compile(r"(?<![a-z])sabtu(?![a-z])"),
+    6: re.compile(r"(?<![a-z])(?:ahad|minggu)(?![a-z])"),  # 'minggu' hanya dipakai utk deteksi hari Ahad
+}
+HARI_RE_STRICT_OTHER = dict(HARI_RE)
+HARI_RE_STRICT_OTHER[6] = re.compile(r"(?<![a-z])ahad(?![a-z])")  # sbg "hari lain", 'minggu' DIABAIKAN (bisa berarti "pekan")
+
+
+def norm_text(text):
+    t = (text or "").lower()
+    t = t.replace("&lt;", "<").replace("&gt;", ">").replace("’", "'").replace("`", "'")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+# =====================================================================
+# GAMBAR
+# =====================================================================
 def is_map_image(img):
+    """Deteksi screenshot peta (sangat terang & hampir polos). Dibuat jauh lebih ketat
+    supaya poster berlatar putih/krem tidak ikut terbuang."""
     try:
-        stat = ImageStat.Stat(img.convert('L'))
-        mean_val = stat.mean[0]
-        std_val = stat.stddev[0]
-        if mean_val > 200 and std_val < 45:
+        gray = img.convert("RGB").resize((128, 128)).convert("L")
+        stat = ImageStat.Stat(gray)
+        if stat.mean[0] > 225 and stat.stddev[0] < 25:
             return True
     except Exception:
         pass
     return False
+
+
+def dhash(img, size=16):
+    g = img.convert("L").resize((size + 1, size), Image.LANCZOS)
+    px = list(g.getdata())
+    bits = 0
+    for row in range(size):
+        for col in range(size):
+            i = row * (size + 1) + col
+            bits = (bits << 1) | (1 if px[i] > px[i + 1] else 0)
+    return bits
+
 
 def apply_center_watermark(img):
     base = img.convert("RGBA")
@@ -122,6 +218,18 @@ def apply_center_watermark(img):
     watermarked = Image.alpha_composite(base, overlay)
     return watermarked.convert("RGB")
 
+
+def encode_jpeg(img):
+    """Selalu di bawah batas 10MB foto Telegram."""
+    buf = BytesIO()
+    for q in (95, 90, 85, 75):
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=q, subsampling=0 if q >= 90 else 2, optimize=True)
+        if buf.tell() <= 9 * 1024 * 1024:
+            break
+    return buf.getvalue()
+
+
 def generate_plain_cover_image(masehi, hijri, now):
     w, h = 1080, 1350
     img = Image.new("RGB", (w, h), color=(18, 18, 18))
@@ -136,7 +244,7 @@ def generate_plain_cover_image(masehi, hijri, now):
         font_sub = font_main = font_hijri = font_foot = ImageFont.load_default()
 
     text_sub = "J A D W A L   K A J I A N   S U N N A H"
-    
+
     hari_names = ["SENIN", "SELASA", "RABU", "KAMIS", "JUMAT", "SABTU", "AHAD"]
     hari_ini = hari_names[now.weekday()]
 
@@ -182,6 +290,7 @@ def generate_plain_cover_image(masehi, hijri, now):
     img.save(out_io, format="JPEG", quality=95, subsampling=0, optimize=True)
     return out_io.getvalue()
 
+
 def upload_temp_image(img_bytes):
     try:
         res = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
@@ -202,143 +311,92 @@ def upload_temp_image(img_bytes):
 
     return None
 
+
+# =====================================================================
+# TANGGAL
+# =====================================================================
 def parse_iso_wib(post_time_iso):
     if not post_time_iso:
         return None
     try:
-        clean_iso = post_time_iso.replace('Z', '+00:00')
+        clean_iso = post_time_iso.replace("Z", "+00:00")
         return datetime.datetime.fromisoformat(clean_iso).astimezone(WIB)
     except Exception:
         return None
 
-def is_recent_post(post_dt, caption, now):
-    if not post_dt:
-        return True
 
-    if post_dt.date() == now.date():
-        return True
+def _expand_days(group):
+    g = group.lower()
+    nums = [int(x) for x in re.findall(r"\d{1,2}", g)]
+    if len(nums) == 2 and re.search(r"(?:-|–|—|s/d|s\.d|sd|sampai|hingga)", g) and nums[0] < nums[1]:
+        return set(range(nums[0], nums[1] + 1))
+    return set(nums)
 
-    yesterday_date = now.date() - datetime.timedelta(days=1)
-    if post_dt.date() == yesterday_date:
-        c = caption.lower()
-        hari_names = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', 'sabtu', 'ahad']
-        hari_ini = hari_names[now.weekday()]
-        
-        if hari_ini in c or f" {now.day} " in f" {c} " or f" {now.day:02d} " in f" {c} ":
-            return True
-        if post_dt.hour >= 12:
-            return True
+
+def analyze_caption_date(caption, now):
+    """Return: 'date_today' | 'day_today' | 'other' | 'neutral'"""
+    c = norm_text(caption)
+
+    # 1. tanggal eksplisit (7 November, 7-8 Nov, 07/11/2026, ...)
+    dates = []
+    for m in DATE_RE.finditer(c):
+        month = MONTH_TOKENS[m.group(2)]
+        year = int(m.group(3)) if m.group(3) and int(m.group(3)) >= 2000 else None
+        for d in _expand_days(m.group(1)):
+            dates.append((d, month, year))
+    for m in NUMERIC_DATE_RE.finditer(c):
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= d <= 31 and 1 <= mo <= 12:
+            dates.append((d, mo, y))
+
+    if dates:
+        for d, mo, y in dates:
+            if d == now.day and mo == now.month and (y is None or y == now.year):
+                return "date_today"
+        return "other"
+
+    # 2. tahun lampau
+    for y in range(2020, now.year):
+        if re.search(rf"(?<!\d){y}(?!\d)", c):
+            return "other"
+
+    # 3. bulan lain disebut tanpa tanggal (hanya nama lengkap, supaya tidak salah tangkap singkatan)
+    mentioned = {num for name, num in FULL_MONTHS.items() if re.search(rf"(?<![a-z]){name}(?![a-z])", c)}
+    if mentioned and now.month not in mentioned:
+        return "other"
+
+    # 4. nama hari
+    idx = now.weekday()
+    if HARI_RE[idx].search(c):
+        return "day_today"
+    for i in range(7):
+        if i != idx and HARI_RE_STRICT_OTHER[i].search(c):
+            return "other"
+
+    return "neutral"
+
+
+def caption_is_for_today(post_dt, caption, now):
+    status = analyze_caption_date(caption, now)
+    if status == "other":
         return False
 
+    age = 0
+    if post_dt:
+        age = max(0, (now.date() - post_dt.date()).days)
+
+    if status == "date_today":
+        return age <= DATE_LOOKBACK_DAYS
+    if status == "day_today":
+        return age <= WEEKDAY_LOOKBACK_DAYS
+
+    # neutral: tidak ada info tanggal di caption
+    if age == 0:
+        return True
+    if age == 1:
+        return post_dt is not None and post_dt.hour >= 12
     return False
 
-def is_not_past_date(caption, now):
-    c = caption.lower()
-
-    for y in range(2020, now.year):
-        if re.search(r'\b' + str(y) + r'\b', c):
-            return False
-
-    current_month = now.month
-    for m_idx, aliases in MONTH_NAMES_ID.items():
-        if m_idx != current_month:
-            for alias in aliases:
-                if re.search(r'\b' + alias + r'\b', c):
-                    has_cur_month = any(re.search(r'\b' + cur_a + r'\b', c) for cur_a in MONTH_NAMES_ID[current_month])
-                    if not has_cur_month:
-                        return False
-
-    hari_all = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', "jum'at", 'sabtu', 'ahad', 'minggu']
-    hari_ini_idx = now.weekday()
-    if hari_ini_idx == 6:
-        hari_ini_set = {'ahad', 'minggu'}
-    elif hari_ini_idx == 4:
-        hari_ini_set = {'jumat', "jum'at"}
-    else:
-        hari_ini_set = {hari_all[hari_ini_idx]}
-        
-    hari_lain_set = set(hari_all) - hari_ini_set
-
-    mentioned_other_day = any(re.search(r'\b' + h + r'\b', c) for h in hari_lain_set)
-    has_today_day = any(re.search(r'\b' + h + r'\b', c) for h in hari_ini_set)
-
-    if mentioned_other_day and not has_today_day:
-        return False
-
-    month_regex = r'(?:jan|feb|mar|apr|mei|jun|jul|agu|agt|sep|okt|nov|des|januari|februari|maret|april|juni|juli|agustus|september|oktober|november|desember)'
-    date_matches = list(re.finditer(r'\b(\d{1,2})\s*(' + month_regex + r')', c))
-    
-    if date_matches:
-        days_current_month = []
-        for dm in date_matches:
-            d_val = int(dm.group(1))
-            m_str = dm.group(2)
-            for m_num, m_names in MONTH_NAMES_ID.items():
-                if m_str in m_names and m_num == now.month:
-                    days_current_month.append(d_val)
-                    break
-        
-        if days_current_month and now.day not in days_current_month:
-            return False
-
-    return True
-
-def is_jabodetabek(text):
-    t = text.lower()
-    
-    # TOLAK MUTLAK JIKA MENYEBUT DAERAH LUAR JABODETABEK
-    if any(l in t for l in LUAR_REGIONS):
-        return False
-
-    header_match = re.search(r'(?:&lt;&lt;|<<)(.*?)(?:&gt;&gt;|>>)', t)
-    if header_match:
-        h = header_match.group(1)
-        if any(j in h for j in JABODETABEK_REGIONS):
-            return True
-        if any(l in h for l in LUAR_REGIONS):
-            return False
-
-    return any(j in t for j in JABODETABEK_REGIONS)
-
-def classify_kajian_category(caption):
-    c = caption.lower()
-
-    # 1. Tolak mutlak jika menyebut daerah luar Jabodetabek
-    if any(l in c for l in LUAR_REGIONS):
-        return "ignore"
-
-    # 2. Header eksplisit << ONLINE >>
-    if re.search(r'(?:&lt;&lt;|<<)\s*online\s*(?:&gt;&gt;|>>)', c):
-        return "online"
-
-    online_keywords = [
-        "online", "zoom", "google meet", "webinar", "virtual", "#kajianonline",
-        "live zoom", "link zoom", "meeting id", "passcode", "zoom.us", "anb channel"
-    ]
-    has_online = any(k in c for k in online_keywords)
-
-    has_physical_masjid = any(m in c for m in [
-        "masjid ", "musholla ", "mushola ", "gedung ", "jl.", "jalan ", "lokasi :", "tempat :"
-    ])
-    has_jabo_region = is_jabodetabek(caption)
-
-    # Online tanpa masjid fisik
-    if has_online and not has_physical_masjid:
-        return "online"
-
-    # Kajian online via zoom tegas
-    if any(k in c for k in ["kajian online", "via zoom", "link zoom", "zoom meeting", "google meet"]):
-        if not ("hadir di masjid" in c or "hadirlah di masjid" in c or "datang ke masjid" in c):
-            return "online"
-
-    # Lokasi fisik Jabodetabek murni
-    if has_jabo_region:
-        return "offline"
-
-    if has_online:
-        return "online"
-
-    return "ignore"
 
 def get_dates():
     now_tz = datetime.timezone(datetime.timedelta(hours=7))
@@ -374,104 +432,401 @@ def get_dates():
     hijri_str = f"{cur_d:02d}/{cur_m:02d}/{cur_y} Hijriah"
     return masehi_str, hijri_str
 
+
+# =====================================================================
+# KLASIFIKASI OFFLINE / ONLINE
+# =====================================================================
+def classify_kajian_category(caption):
+    c = norm_text(caption)
+
+    header_m = HEADER_RE.search(c)
+    header = header_m.group(1) if header_m else ""
+
+    # Header eksplisit << ONLINE >>
+    if header and re.search(r"(?<![a-z])online(?![a-z])", header):
+        return "online"
+
+    header_jabo = bool(header and JABO_RE.search(header))
+
+    # Tolak jika menyebut daerah luar Jabodetabek (kecuali header sudah tegas menyebut Jabodetabek)
+    c_luar = c
+    for phrase in LUAR_SAFE_PHRASES:
+        c_luar = c_luar.replace(phrase, " ")
+    if not header_jabo and LUAR_RE.search(c_luar):
+        return "ignore"
+
+    has_jabo = header_jabo or bool(JABO_RE.search(c))
+    has_online = any(k in c for k in ONLINE_KEYWORDS)
+    has_physical = any(k in c for k in PHYSICAL_MARKERS)
+
+    if has_online and not has_physical:
+        return "online"
+
+    if any(k in c for k in STRICT_ONLINE_KEYWORDS):
+        if not any(k in c for k in ("hadir di masjid", "hadirlah di masjid", "datang ke masjid")):
+            return "online"
+
+    if has_jabo:
+        return "offline"
+
+    if has_online:
+        return "online"
+
+    if ACCEPT_UNKNOWN_REGION and has_physical:
+        return "offline"
+
+    return "ignore"
+
+
+# =====================================================================
+# SCRAPING TELEGRAM
+# =====================================================================
+def http_get(url, headers, retries=3, timeout=20):
+    for attempt in range(retries):
+        try:
+            r = requests.get(url, headers=headers, timeout=timeout)
+            if r.status_code == 200:
+                return r.text
+            if r.status_code == 429:
+                time.sleep(5 * (attempt + 1))
+        except Exception as e:
+            print(f"[WARN] GET {url} gagal (percobaan {attempt + 1}): {e}")
+        time.sleep(1 + attempt)
+    return None
+
+
+def parse_message_chunk(chunk):
+    id_m = re.search(r'data-post="[^"/]+/(\d+)"', chunk)
+    if not id_m:
+        return None
+    msg_id = int(id_m.group(1))
+
+    time_m = re.search(r'<time[^>]*datetime="([^"]+)"', chunk)
+    dt = parse_iso_wib(time_m.group(1)) if time_m else None
+
+    # buang avatar channel supaya tidak dianggap foto
+    clean = re.sub(r'<div class="tgme_widget_message_user">.*?</div>', "", chunk, flags=re.DOTALL)
+
+    text = ""
+    text_m = re.search(r'<div class="tgme_widget_message_text js-message_text[^"]*"[^>]*>(.*?)</div>', clean, re.DOTALL)
+    if not text_m:
+        text_m = re.search(r'<div class="tgme_widget_message_text(?![^"]*reply)[^"]*"[^>]*>(.*?)</div>', clean, re.DOTALL)
+    if text_m:
+        raw = re.sub(r"<br\s*/?>", "\n", text_m.group(1))
+        text = html.unescape(re.sub(r"<[^>]+>", " ", raw)).strip()
+
+    photos = []
+    for tag in re.findall(r"<a[^>]*tgme_widget_message_photo_wrap[^>]*>", clean):
+        u = re.search(r"background-image:url\('([^']+)'\)", tag)
+        if u and u.group(1) not in photos:
+            photos.append(u.group(1))
+
+    return {
+        "id": msg_id,
+        "dt": dt,
+        "text": text,
+        "photos": photos,
+        "grouped": "tgme_widget_message_grouped" in chunk,
+        "caption": "",
+    }
+
+
+def fetch_source_messages(source, headers, cutoff_date):
+    url = f"https://t.me/s/{source}"
+    msgs = {}
+
+    for page in range(MAX_PAGES_PER_SOURCE):
+        html_content = http_get(url, headers)
+        if not html_content:
+            print(f"[ERROR] Gagal membuka {url}")
+            break
+
+        chunks = re.split(r'(?=<div class="tgme_widget_message_wrap)', html_content)
+        page_msgs = []
+        for ch in chunks:
+            if not ch.startswith('<div class="tgme_widget_message_wrap'):
+                continue
+            pm = parse_message_chunk(ch)
+            if pm:
+                page_msgs.append(pm)
+
+        if not page_msgs:
+            break
+
+        for pm in page_msgs:
+            msgs[pm["id"]] = pm
+
+        min_id = min(pm["id"] for pm in page_msgs)
+        dts = [pm["dt"] for pm in page_msgs if pm["dt"]]
+        if dts and min(dts).date() < cutoff_date:
+            break
+        if min_id <= 1:
+            break
+
+        url = f"https://t.me/s/{source}?before={min_id}"
+        time.sleep(0.3)
+
+    print(f"[INFO] @{source}: {len(msgs)} pesan dibaca")
+    return list(msgs.values())
+
+
+def assign_captions(msgs):
+    """Album Telegram = beberapa pesan berurutan; caption hanya ada di salah satunya
+    (pertama ATAU terakhir). Caption dibagikan ke seluruh foto dalam album yang sama."""
+    msgs = sorted(msgs, key=lambda m: m["id"])
+
+    # pesan anak album sering tanpa <time>; pinjam dari pesan sebelumnya
+    for i, m in enumerate(msgs):
+        if m["dt"] is None and i > 0 and msgs[i - 1]["dt"] and m["grouped"]:
+            m["dt"] = msgs[i - 1]["dt"]
+
+    runs, cur = [], []
+    for m in msgs:
+        if m["grouped"] and cur and cur[-1]["grouped"] and m["id"] == cur[-1]["id"] + 1:
+            cur.append(m)
+        else:
+            if cur:
+                runs.append(cur)
+            cur = [m]
+    if cur:
+        runs.append(cur)
+
+    for run in runs:
+        if len(run) == 1 and not run[0]["grouped"]:
+            run[0]["caption"] = run[0]["text"]
+            continue
+
+        current = ""
+        if run[0]["text"]:  # caption di pesan pertama album
+            for m in run:
+                if m["text"]:
+                    current = m["text"]
+                m["caption"] = current
+        else:               # caption di pesan terakhir album
+            for m in reversed(run):
+                if m["text"]:
+                    current = m["text"]
+                m["caption"] = current
+
+    return msgs
+
+
 def fetch_telegram_posters(now, seen_urls):
     headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"}
-    raw_offline = []
-    raw_online = []
-    yesterday = now.date() - datetime.timedelta(days=1)
+    cutoff = now.date() - datetime.timedelta(days=DATE_LOOKBACK_DAYS)
+    raw_offline, raw_online = [], []
 
     for source in SOURCES_TELEGRAM:
-        url = f"https://t.me/s/{source}"
         print(f"[INFO] Membaca feed Telegram @{source}...")
+        stats = Counter()
 
-        current_album_caption = ""
-        current_album_dt = None
+        msgs = fetch_source_messages(source, headers, cutoff)
+        msgs = assign_captions(msgs)
 
-        for page in range(12):
-            if len(raw_offline) >= MAX_POSTERS:
-                break
+        for m in msgs:
+            photos = m["photos"]
+            if not photos:
+                continue
+            n = len(photos)
+            caption = m["caption"]
 
-            try:
-                r = requests.get(url, headers=headers, timeout=15)
-                html_content = r.text
-            except Exception as e:
-                print(f"[ERROR] Gagal membuka {url}: {e}")
-                break
+            if not caption:
+                stats["tanpa_caption"] += n
+                continue
+            if any(bad in caption.lower() for bad in BAD_KEYWORDS):
+                stats["kata_terlarang"] += n
+                continue
+            if not caption_is_for_today(m["dt"], caption, now):
+                stats["bukan_hari_ini"] += n
+                continue
 
-            raw_msgs = re.findall(
-                r'<div class=\"tgme_widget_message_wrap[^\"]*\".*?</div>\s*</div>\s*</div>',
-                html_content,
-                re.DOTALL
-            )
-            if not raw_msgs:
-                break
+            kategori = classify_kajian_category(caption)
+            if kategori == "ignore":
+                stats["region_ditolak"] += n
+                continue
 
-            for m in raw_msgs:
-                if len(raw_offline) >= MAX_POSTERS:
-                    break
-
-                time_match = re.search(r'<time datetime=\"([^\"]+)\"', m)
-                if time_match:
-                    post_dt = parse_iso_wib(time_match.group(1))
-                    if post_dt:
-                        current_album_dt = post_dt
+            for p_url in photos:
+                if p_url in seen_urls:
+                    stats["url_duplikat"] += 1
+                    continue
+                seen_urls.add(p_url)
+                if kategori == "offline":
+                    raw_offline.append((p_url, caption))
+                    stats["lolos_offline"] += 1
                 else:
-                    post_dt = current_album_dt
+                    raw_online.append((p_url, caption))
+                    stats["lolos_online"] += 1
 
-                if post_dt and post_dt.date() < yesterday:
-                    continue
-
-                text_match = re.search(r'<div class=\"tgme_widget_message_text[^\"]*\"[^>]*>(.*?)</div>', m, re.DOTALL)
-                
-                # Update caption hanya jika ada teks baru
-                if text_match:
-                    clean = html.unescape(re.sub(r'<[^>]+>', ' ', text_match.group(1))).strip()
-                    current_album_caption = clean
-
-                if not current_album_caption:
-                    continue
-
-                # Tolak jika menyebut kota luar (Bandung, Garut, Kediri, Jatim)
-                if any(l in current_album_caption.lower() for l in LUAR_REGIONS):
-                    continue
-
-                if not is_recent_post(post_dt, current_album_caption, now):
-                    continue
-
-                if any(bad in current_album_caption.lower() for bad in ["ayam goreng", "mbok berek", "tempat parkir", "denah lokasi"]):
-                    continue
-
-                if not is_not_past_date(current_album_caption, now):
-                    continue
-
-                photos = re.findall(r'<a[^>]+class=\"[^\"]*tgme_widget_message_photo_wrap[^\"]*\"[^>]+style=\"background-image:url\(\'([^\']+)\'\)\"', m)
-                if not photos:
-                    photos = re.findall(r'background-image:url\(\'(https://cdn\d*\.telesco\.pe/file/[^\']+)\'\)', m)
-
-                if not photos:
-                    continue
-
-                kategori = classify_kajian_category(current_album_caption)
-
-                for p_url in photos:
-                    if p_url in seen_urls:
-                        continue
-                    seen_urls.add(p_url)
-
-                    if kategori == "offline":
-                        raw_offline.append((p_url, current_album_caption))
-                    elif kategori == "online":
-                        raw_online.append((p_url, current_album_caption))
-
-            post_ids = [int(x) for x in re.findall(r'data-post=\"[^\"]+/(\d+)\"', html_content)]
-            if not post_ids:
-                break
-
-            min_id = min(post_ids)
-            url = f"https://t.me/s/{source}?before={min_id}"
+        print(f"[STATS] @{source}: {dict(stats)}")
 
     return raw_offline, raw_online
 
+
+# =====================================================================
+# DOWNLOAD, FILTER, DEDUP
+# =====================================================================
+def fetch_image_bytes(p_url):
+    for attempt in range(3):
+        try:
+            resp = requests.get(p_url, timeout=20)
+            if resp.status_code == 200 and resp.content:
+                return resp.content
+        except Exception:
+            pass
+        time.sleep(1 + attempt)
+    return None
+
+
+def download_filter_and_deduplicate(photo_tuples, seen):
+    """seen = {'md5': set(), 'dhash': list}  (dibagi antara offline & online)"""
+    unique_photos = []
+    stats = Counter()
+
+    with ThreadPoolExecutor(max_workers=DOWNLOAD_WORKERS) as ex:
+        contents = list(ex.map(lambda t: fetch_image_bytes(t[0]), photo_tuples))
+
+    for (p_url, caption), content in zip(photo_tuples, contents):
+        if len(unique_photos) >= MAX_POSTERS:
+            break
+        if not content:
+            stats["gagal_download"] += 1
+            continue
+        try:
+            img = Image.open(BytesIO(content))
+            img.load()
+            w, h = img.size
+
+            if w < MIN_SIDE and h < MIN_SIDE:
+                stats["terlalu_kecil"] += 1
+                continue
+            if w > h * MAX_ASPECT:
+                stats["banner_lebar"] += 1
+                continue
+            if is_map_image(img):
+                stats["peta"] += 1
+                print(f"[FILTER SKIP] Gambar peta diabaikan: {caption[:30]!r}")
+                continue
+
+            md5 = hashlib.md5(content).hexdigest()
+            if md5 in seen["md5"]:
+                stats["duplikat_md5"] += 1
+                continue
+
+            dh = dhash(img)
+            if any(bin(dh ^ other).count("1") <= DHASH_MAX_DIST for other in seen["dhash"]):
+                stats["duplikat_mirip"] += 1
+                continue
+
+            seen["md5"].add(md5)
+            seen["dhash"].append(dh)
+
+            if max(img.size) > 2560:
+                img.thumbnail((2560, 2560), Image.LANCZOS)
+
+            hd_bytes = encode_jpeg(apply_center_watermark(img))
+            unique_photos.append((hd_bytes, caption, p_url))
+            stats["lolos"] += 1
+        except Exception as e:
+            stats["error_proses"] += 1
+            print(f"[WARN] Gagal proses poster: {e}")
+
+    print(f"[STATS] Filter gambar: {dict(stats)}")
+    return unique_photos
+
+
+# =====================================================================
+# KIRIM KE TELEGRAM
+# =====================================================================
+def _tg_request(method, data=None, files=None, timeout=120, retries=4):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    for attempt in range(1, retries + 1):
+        try:
+            r = requests.post(url, data=data, files=files, timeout=timeout)
+            if r.status_code == 200:
+                return True
+            if r.status_code == 429:
+                wait = 5
+                try:
+                    wait = int(r.json().get("parameters", {}).get("retry_after", 5))
+                except Exception:
+                    pass
+                print(f"[RATE LIMIT] Telegram minta tunggu {wait}s ({method})")
+                time.sleep(wait + 1)
+                continue
+            print(f"[ERROR] Telegram {method}: {r.status_code} - {r.text[:300]}")
+        except Exception as e:
+            print(f"[ERROR] Telegram {method} percobaan {attempt}: {e}")
+        time.sleep(3 * attempt)
+    return False
+
+
+def send_message(text):
+    return _tg_request("sendMessage", data={
+        "chat_id": CHANNEL_ID,
+        "text": text,
+        "disable_web_page_preview": "true"
+    }, timeout=30)
+
+
+def plan_chunks(items, size=10):
+    """sendMediaGroup wajib 2-10 item. Jangan sisakan chunk berisi 1 foto."""
+    chunks = [items[i:i + size] for i in range(0, len(items), size)]
+    if len(chunks) > 1 and len(chunks[-1]) == 1:
+        chunks[-1].insert(0, chunks[-2].pop())
+    return chunks
+
+
+def _send_single_photo(img_bytes):
+    return _tg_request("sendPhoto", data={"chat_id": CHANNEL_ID},
+                       files={"photo": ("poster.jpg", img_bytes, "image/jpeg")}, retries=3)
+
+
+def send_albums_from_bytes(photo_items, category_name="Offline"):
+    if not photo_items:
+        return
+
+    chunks = plan_chunks(photo_items)
+    sent, failed = 0, 0
+
+    for idx, chunk in enumerate(chunks, 1):
+        if len(chunk) == 1:
+            ok = _send_single_photo(chunk[0][0])
+        else:
+            files, media = {}, []
+            for i, item in enumerate(chunk):
+                field = f"photo_{i}"
+                files[field] = (f"{field}.jpg", item[0], "image/jpeg")
+                media.append({"type": "photo", "media": f"attach://{field}"})
+            ok = _tg_request("sendMediaGroup", data={"chat_id": CHANNEL_ID, "media": json.dumps(media)}, files=files)
+
+            if not ok:
+                print(f"[FALLBACK] Album {category_name} #{idx} gagal, kirim satu per satu...")
+                ok_count = 0
+                for item in chunk:
+                    if _send_single_photo(item[0]):
+                        ok_count += 1
+                    time.sleep(2)
+                sent += ok_count
+                failed += len(chunk) - ok_count
+                if idx < len(chunks):
+                    time.sleep(4)
+                continue
+
+        if ok:
+            sent += len(chunk)
+            print(f"[SUCCESS] Album {category_name} #{idx} ({len(chunk)} poster HD) terkirim.")
+        else:
+            failed += len(chunk)
+
+        if idx < len(chunks):
+            time.sleep(4)
+
+    print(f"[RINGKAS] {category_name}: terkirim {sent}, gagal {failed} dari {len(photo_items)} poster")
+
+
+# =====================================================================
+# INSTAGRAM VIA BUFFER
+# =====================================================================
 def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
     if not buffer_token:
         print("[BUFFER] BUFFER_ACCESS_TOKEN kosong, lewati Instagram.")
@@ -486,12 +841,14 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
         q_acc = "query { account { organizations { id name } } }"
         r_acc = requests.post("https://api.buffer.com", headers=headers, json={"query": q_acc}, timeout=15)
         res_acc = r_acc.json()
-        
+
         if r_acc.status_code != 200 or not res_acc.get("data") or not res_acc["data"].get("account"):
+            print(f"[BUFFER] Gagal mengambil account Buffer. Respon API: {r_acc.text}")
             return False
 
         orgs = res_acc["data"]["account"].get("organizations", [])
         if not orgs:
+            print("[BUFFER] Tidak ditemukan organisasi di akun Buffer.")
             return False
 
         org_id = orgs[0]["id"]
@@ -513,9 +870,11 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
         for ch in channels:
             if ch.get("service") == "instagram":
                 ig_channel_id = ch.get("id")
+                print(f"[BUFFER] Channel Instagram ditemukan: {ch.get('name')} (ID: {ig_channel_id})")
                 break
 
         if not ig_channel_id:
+            print(f"[BUFFER] Channel Instagram tidak ditemukan di organisasi ini. Channels: {channels}")
             return False
 
         escaped_caption = json.dumps(caption_text)
@@ -555,135 +914,54 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
 
         if res_data.get("data", {}).get("createPost", {}).get("post"):
             pid = res_data["data"]["createPost"]["post"]["id"]
-            print(f"[BUFFER SUCCESS] Berhasil memposting ke Instagram! Post ID: {pid}")
+            print(f"[BUFFER SUCCESS] Berhasil memposting ke Instagram via Buffer! Post ID: {pid}")
             return True
+        elif res_data.get("data", {}).get("createPost", {}).get("message"):
+            print(f"[BUFFER ERROR] MutationError: {res_data['data']['createPost']['message']}")
+        else:
+            print(f"[BUFFER WARN] Response: {res_data}")
+
     except Exception as e:
         print(f"[BUFFER ERROR] Exception: {e}")
 
     return False
 
-def send_message(text):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": CHANNEL_ID,
-        "text": text,
-        "disable_web_page_preview": True
-    }
-    r = requests.post(url, json=payload, timeout=15)
-    return r.json()
 
-def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
-    unique_photos = []
-    
-    for p_url, caption in photo_tuples:
-        if len(unique_photos) >= MAX_POSTERS:
-            break
-        try:
-            resp = requests.get(p_url, timeout=15)
-            if resp.status_code == 200:
-                img = Image.open(BytesIO(resp.content))
-                w, h = img.size
-
-                # Tolak gambar low-res
-                if w < 700 and h < 700:
-                    continue
-
-                # KUNCI UTAMA: Poster resmi wajib vertikal (portrait).
-                # Foto gedung masjid tampak depan, foto selimut, foto mimbar, dan foto ruangan
-                # semuanya berbentuk melebar / bujur sangkar (w >= h * 0.92) sehingga otomatis DITOLAK!
-                if w >= h * 0.92:
-                    print(f"[FILTER SKIP] Foto non-poster diabaikan (bukan portrait): {caption[:30]}")
-                    continue
-
-                if is_map_image(img):
-                    print(f"[FILTER SKIP] Gambar peta Google Maps diabaikan: {caption[:30]}")
-                    continue
-
-                img_hash = hashlib.md5(resp.content).hexdigest()
-                if img_hash in seen_image_hashes:
-                    continue
-                seen_image_hashes.add(img_hash)
-
-                watermarked_img = apply_center_watermark(img)
-
-                out_io = BytesIO()
-                watermarked_img.save(out_io, format="JPEG", quality=95, subsampling=0, optimize=True)
-                hd_bytes = out_io.getvalue()
-
-                unique_photos.append((hd_bytes, caption, p_url))
-        except Exception as e:
-            print(f"[WARN] Gagal proses poster: {e}")
-
-    return unique_photos
-
-def send_albums_from_bytes(photo_items, category_name="Offline"):
-    if not photo_items:
-        return
-
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMediaGroup"
-    chunks = [photo_items[i:i + 10] for i in range(0, len(photo_items), 10)]
-
-    for idx, chunk in enumerate(chunks, 1):
-        files = {}
-        media = []
-        for i, item in enumerate(chunk):
-            img_bytes = item[0]
-            field_name = f"photo_{i}"
-            files[field_name] = (f"{field_name}.jpg", img_bytes, "image/jpeg")
-            media.append({"type": "photo", "media": f"attach://{field_name}"})
-
-        data = {
-            "chat_id": CHANNEL_ID,
-            "media": json.dumps(media)
-        }
-
-        try:
-            r = requests.post(url, data=data, files=files, timeout=50)
-            if r.status_code == 200:
-                print(f"[SUCCESS] Album {category_name} #{idx} ({len(media)} poster HD) terkirim.")
-            else:
-                print(f"[ERROR] Telegram API Error: {r.status_code} - {r.text}")
-        except Exception as e:
-            print(f"[ERROR] Gagal kirim album {category_name} #{idx}: {e}")
-
-        if idx < len(chunks):
-            time.sleep(3)
-
+# =====================================================================
+# JOB HARIAN
+# =====================================================================
 def run_daily_job():
-    print("=== MEMULAI UPDATE HARIAN KAJIAN (TELEGRAM + INSTAGRAM OPSI B + ZERO LEAK) ===")
-    now_tz = datetime.timezone(datetime.timedelta(hours=7))
-    now = datetime.datetime.now(now_tz)
+    print("=== MEMULAI UPDATE HARIAN KAJIAN (TELEGRAM + INSTAGRAM OPSI B) ===")
+    if not BOT_TOKEN:
+        raise SystemExit("TELEGRAM_BOT_TOKEN belum di-set.")
+
+    now = datetime.datetime.now(WIB)
     masehi, hijri = get_dates()
 
     seen_urls = set()
-    seen_hashes = set()
+    seen = {"md5": set(), "dhash": []}
 
     tele_offline, tele_online = fetch_telegram_posters(now, seen_urls)
+    print(f"[INFO] Kandidat sebelum filter gambar -> offline: {len(tele_offline)}, online: {len(tele_online)}")
 
-    # 1. KAJIAN OFFLINE HARI INI KE TELEGRAM
-    unique_offline = download_filter_and_deduplicate(tele_offline, seen_hashes)
+    # 1. KAJIAN OFFLINE
+    unique_offline = download_filter_and_deduplicate(tele_offline, seen)
     print(f"Total Poster Offline HD: {len(unique_offline)}")
-    
-    if unique_offline:
-        if now.weekday() == 4:
-            judul_offline = "Kajian Offline & Khutbah Jumat"
-        else:
-            judul_offline = "Kajian Offline"
 
-        pembatas_offline = f"{judul_offline}\n{masehi}\n{hijri}"
-        send_message(pembatas_offline)
+    if unique_offline:
+        judul_offline = "Kajian Offline & Khutbah Jumat" if now.weekday() == 4 else "Kajian Offline"
+        send_message(f"{judul_offline}\n{masehi}\n{hijri}")
         send_albums_from_bytes(unique_offline, category_name="Offline")
 
-    # 2. KAJIAN ONLINE HARI INI KE TELEGRAM
-    unique_online = download_filter_and_deduplicate(tele_online, seen_hashes)
+    # 2. KAJIAN ONLINE
+    unique_online = download_filter_and_deduplicate(tele_online, seen)
     print(f"Total Poster Online HD: {len(unique_online)}")
-    
+
     if unique_online:
-        pembatas_online = f"Kajian Online\n{masehi}\n{hijri}"
-        send_message(pembatas_online)
+        send_message(f"Kajian Online\n{masehi}\n{hijri}")
         send_albums_from_bytes(unique_online, category_name="Online")
 
-    # 3. POSTING OTOMATIS KE INSTAGRAM (@kajian_sunnah_jakarta) - OPSI B
+    # 3. INSTAGRAM (OPSI B)
     if BUFFER_ACCESS_TOKEN:
         print("[INFO] Menyiapkan Cover Tanggal Minimalis untuk Instagram (Opsi B)...")
         cover_bytes = generate_plain_cover_image(masehi, hijri, now)
@@ -703,14 +981,13 @@ def run_daily_job():
             post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, cover_url, ig_caption)
         elif unique_offline:
             print("[INFO] Cover upload gagal, menggunakan poster kajian offline pertama sebagai cadangan...")
-            top_photo_url = unique_offline[0][2]
-            post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, top_photo_url, ig_caption)
+            post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, unique_offline[0][2], ig_caption)
         elif unique_online:
             print("[INFO] Menggunakan poster kajian online pertama sebagai cadangan...")
-            top_photo_url = unique_online[0][2]
-            post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, top_photo_url, ig_caption)
+            post_to_buffer_instagram(BUFFER_ACCESS_TOKEN, unique_online[0][2], ig_caption)
 
     print("=== SELESAI UPDATE HARIAN ===")
+
 
 if __name__ == "__main__":
     run_daily_job()
