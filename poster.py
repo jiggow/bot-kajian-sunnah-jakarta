@@ -12,12 +12,11 @@ import datetime
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
 BUFFER_ACCESS_TOKEN = os.getenv("BUFFER_ACCESS_TOKEN", "").strip()
-FB_COOKIES = os.getenv("FB_COOKIES", "")
+FB_COOKIES = os.getenv("FB_COOKIES", "").strip()
 
 SOURCES_TELEGRAM = ["jadwalkajianID", "anbofficial", "firanda_andirja"]
 FB_PROFILE_ID = "61577626051161"
 
-# Dinaikkan ke 300 agar menampung seluruh puluhan poster akhir pekan
 MAX_POSTERS = 300
 WIB = datetime.timezone(datetime.timedelta(hours=7))
 
@@ -56,7 +55,7 @@ LUAR_REGIONS = [
     "lebak", "medan", "padang", "pekanbaru", "palembang", "lampung", "aceh", "batam",
     "makassar", "banjarmasin", "samarinda", "balikpapan", "pontianak", "manado", "bali",
     "denpasar", "lombok", "mataram", "jember", "banyuwangi", "kediri", "cimahi",
-    "purbalingga", "boyolali", "karanganyar"
+    "purbalingga", "boyolali", "karanganyar", "jawa timur", "jatim", "jawa tengah", "jateng"
 ]
 
 MONTH_NAMES_ID = {
@@ -236,7 +235,6 @@ def is_recent_post(post_dt, caption, now):
         
         if hari_ini in c or f" {now.day} " in f" {c} " or f" {now.day:02d} " in f" {c} ":
             return True
-        # Izinkan jadwal yang dirilis kemarin sejak jam 12:00 siang ke atas
         if post_dt.hour >= 12:
             return True
         return False
@@ -273,7 +271,6 @@ def is_not_past_date(caption, now):
     mentioned_other_day = any(re.search(r'\b' + h + r'\b', c) for h in hari_lain_set)
     has_today_day = any(re.search(r'\b' + h + r'\b', c) for h in hari_ini_set)
 
-    # Hanya tolak jika menyebut hari lain TANPA menyebut hari ini
     if mentioned_other_day and not has_today_day:
         return False
 
@@ -290,7 +287,6 @@ def is_not_past_date(caption, now):
                     days_current_month.append(d_val)
                     break
         
-        # Lolos selama tanggal hari ini ada di dalam teks
         if days_current_month and now.day not in days_current_month:
             return False
 
@@ -298,6 +294,11 @@ def is_not_past_date(caption, now):
 
 def is_jabodetabek(text):
     t = text.lower()
+    
+    # TOLAK MUTLAK JIKA MENYEBUT DAERAH LUAR JABODETABEK
+    if any(l in t for l in LUAR_REGIONS):
+        return False
+
     header_match = re.search(r'(?:&lt;&lt;|<<)(.*?)(?:&gt;&gt;|>>)', t)
     if header_match:
         h = header_match.group(1)
@@ -306,22 +307,16 @@ def is_jabodetabek(text):
         if any(l in h for l in LUAR_REGIONS):
             return False
 
-    has_jabo = any(j in t for j in JABODETABEK_REGIONS)
-    has_luar = False
-    for l in LUAR_REGIONS:
-        if (f"kota {l}" in t or f"kabupaten {l}" in t or f"kab. {l}" in t or 
-            f"wilayah {l}" in t or f"<< {l}" in t or f"- {l} &gt;&gt;" in t):
-            has_luar = True
-            break
-            
-    if has_luar and not has_jabo:
-        return False
-        
-    return has_jabo
+    return any(j in t for j in JABODETABEK_REGIONS)
 
 def classify_kajian_category(caption):
     c = caption.lower()
 
+    # 1. Tolak mutlak jika menyebut daerah luar Jabodetabek (Bandung, Kediri, Garut, dll)
+    if any(l in c for l in LUAR_REGIONS):
+        return "ignore"
+
+    # 2. Header eksplisit << ONLINE >>
     if re.search(r'(?:&lt;&lt;|<<)\s*online\s*(?:&gt;&gt;|>>)', c):
         return "online"
 
@@ -336,14 +331,17 @@ def classify_kajian_category(caption):
     ])
     has_jabo_region = is_jabodetabek(caption)
 
+    # Online tanpa masjid fisik
     if has_online and not has_physical_masjid:
         return "online"
 
+    # Kajian online via zoom tegas
     if any(k in c for k in ["kajian online", "via zoom", "link zoom", "zoom meeting", "google meet"]):
         if not ("hadir di masjid" in c or "hadirlah di masjid" in c or "datang ke masjid" in c):
             return "online"
 
-    if has_jabo_region or has_physical_masjid:
+    # Lokasi fisik Jabodetabek murni
+    if has_jabo_region:
         return "offline"
 
     if has_online:
@@ -398,8 +396,7 @@ def fetch_telegram_posters(now, seen_urls):
         current_album_caption = ""
         current_album_dt = None
 
-        # 20 HALAMAN AGAR MENJANGKAU 250-300 PESAN TERAKHIR (MENYAPU BERSIH SELURUH ALBUM BEKASI & TANGSEL)
-        for page in range(20):
+        for page in range(15):
             if len(raw_offline) >= MAX_POSTERS:
                 break
 
@@ -456,7 +453,6 @@ def fetch_telegram_posters(now, seen_urls):
 
                 kategori = classify_kajian_category(current_album_caption)
 
-                # Ambil seluruh poster di dalam album tanpa dipotong
                 for p_url in photos:
                     if p_url in seen_urls:
                         continue
@@ -477,34 +473,51 @@ def fetch_telegram_posters(now, seen_urls):
     return raw_offline, raw_online
 
 def fetch_facebook_profile_posters(now, seen_urls):
+    """Menyedot langsung seluruh poster album resolusi tinggi dari Facebook Jadwal Kajian"""
     raw_offline = []
     raw_online = []
 
     if not FB_COOKIES:
         return raw_offline, raw_online
 
-    url = f"https://m.facebook.com/profile.php?id={FB_PROFILE_ID}"
+    print("[INFO] Mengambil poster langsung dari Facebook Page Jadwal Kajian...")
     headers = {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
         "Cookie": FB_COOKIES
     }
 
-    try:
-        r = requests.get(url, headers=headers, timeout=20)
-        html_doc = r.text
-        img_urls = re.findall(r'href=\"(/photo\.php\?[^\"]+)\"', html_doc)
-        for link in img_urls:
-            full_img_page = f"https://m.facebook.com{link}"
-            r_img = requests.get(full_img_page, headers=headers, timeout=10)
-            src_match = re.search(r'src=\"(https://scontent[^\"]+)\"', r_img.text)
-            if src_match:
-                p_url = src_match.group(1).replace("&amp;", "&")
-                if p_url not in seen_urls:
-                    seen_urls.add(p_url)
-                    raw_offline.append((p_url, "Kajian Facebook Profile"))
-    except Exception as e:
-        print(f"[ERROR] Gagal membaca Facebook Profile: {e}")
+    fb_urls = [
+        f"https://m.facebook.com/profile.php?id={FB_PROFILE_ID}",
+        f"https://m.facebook.com/profile.php?id={FB_PROFILE_ID}&sk=photos"
+    ]
 
+    for u in fb_urls:
+        try:
+            r = requests.get(u, headers=headers, timeout=20)
+            html_doc = r.text
+
+            fb_photos = re.findall(r'(https://scontent[^\s"\'&]+)', html_doc)
+            for p_url in fb_photos:
+                clean_url = p_url.replace("&amp;", "&")
+                if any(ext in clean_url for ext in [".jpg", ".png", ".jpeg"]) and clean_url not in seen_urls:
+                    if "p50x50" not in clean_url and "s50x50" not in clean_url and "cp0" not in clean_url:
+                        seen_urls.add(clean_url)
+                        raw_offline.append((clean_url, "Kajian Facebook Album"))
+
+            photo_links = re.findall(r'href=\"(/photo\.php\?[^\"]+)\"', html_doc)
+            for link in photo_links[:50]:
+                full_link = f"https://m.facebook.com{link}"
+                r_sub = requests.get(full_link, headers=headers, timeout=10)
+                img_src = re.search(r'src=\"(https://scontent[^\"]+)\"', r_sub.text)
+                if img_src:
+                    hd_url = img_src.group(1).replace("&amp;", "&")
+                    if hd_url not in seen_urls:
+                        seen_urls.add(hd_url)
+                        raw_offline.append((hd_url, "Kajian Facebook Album"))
+        except Exception as e:
+            print(f"[WARN] Facebook fetch error: {e}")
+
+    print(f"[INFO] Berhasil mengambil {len(raw_offline)} poster dari Facebook.")
     return raw_offline, raw_online
 
 def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
