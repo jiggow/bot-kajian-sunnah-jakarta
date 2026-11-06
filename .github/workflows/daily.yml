@@ -1,17 +1,17 @@
 name: Daily Kajian Poster
 
 on:
-  workflow_dispatch: # Hanya dipicu tepat waktu oleh cron-job.org
+  workflow_dispatch:
 
 jobs:
   daily-post:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v3
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v4
         with:
           python-version: '3.10'
 
@@ -20,6 +20,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           BUFFER_ACCESS_TOKEN: ${{ secrets.BUFFER_ACCESS_TOKEN }}
+          FB_COOKIES: ${{ secrets.FB_COOKIES }}
         run: |
           pip install requests Pillow
           python poster.py
