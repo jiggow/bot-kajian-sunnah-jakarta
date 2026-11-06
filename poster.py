@@ -14,7 +14,6 @@ CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "@KajianSunnahJakarta")
 BUFFER_ACCESS_TOKEN = os.getenv("BUFFER_ACCESS_TOKEN", "").strip()
 FB_COOKIES = os.getenv("FB_COOKIES", "")
 
-# Sumber Telegram Resmi (Ditambah channel online harian terpercaya)
 SOURCES_TELEGRAM = ["jadwalkajianID", "anbofficial", "firanda_andirja"]
 FB_PROFILE_ID = "61577626051161"
 
@@ -70,7 +69,7 @@ MONTH_NAMES_ID = {
 }
 
 def is_map_image(img):
-    """Mendeteksi apakah gambar adalah screenshot peta jalan Google Maps"""
+    """Mendeteksi apakah gambar adalah screenshot peta Google Maps"""
     try:
         stat = ImageStat.Stat(img.convert('L'))
         mean_val = stat.mean[0]
@@ -185,7 +184,6 @@ def generate_plain_cover_image(masehi, hijri, now):
 
 def upload_temp_image(img_bytes):
     """Unggah cover sementara ke image host yang aman dari pemblokiran GitHub Actions"""
-    # Host 1: tmpfiles.org
     try:
         res = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200:
@@ -194,28 +192,26 @@ def upload_temp_image(img_bytes):
                 dl_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
                 print(f"[INFO] Upload cover berhasil via tmpfiles: {dl_url}")
                 return dl_url
-    except Exception as e:
-        print(f"[DEBUG] tmpfiles error: {e}")
+    except Exception:
+        pass
 
-    # Host 2: envs.sh
     try:
         res = requests.post("https://envs.sh", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200 and res.text.strip().startswith("http"):
             u = res.text.strip()
             print(f"[INFO] Upload cover berhasil via envs.sh: {u}")
             return u
-    except Exception as e:
-        print(f"[DEBUG] envs.sh error: {e}")
+    except Exception:
+        pass
 
-    # Host 3: 0x0.st
     try:
         res = requests.post("https://0x0.st", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200 and res.text.strip().startswith("http"):
             u = res.text.strip()
             print(f"[INFO] Upload cover berhasil via 0x0.st: {u}")
             return u
-    except Exception as e:
-        print(f"[DEBUG] 0x0.st error: {e}")
+    except Exception:
+        pass
 
     return None
 
@@ -229,7 +225,7 @@ def parse_iso_wib(post_time_iso):
         return None
 
 def is_recent_post(post_dt, caption, now):
-    """Hanya izinkan postingan hari ini atau rilis tadi malam (>= 18:00 WIB)"""
+    """Hanya izinkan postingan hari ini atau rilis kemarin sore/malam (>= 15:00 WIB)"""
     if not post_dt:
         return True
 
@@ -243,7 +239,7 @@ def is_recent_post(post_dt, caption, now):
         hari_ini = hari_names[now.weekday()]
         if hari_ini in c or f" {now.day} " in f" {c} ":
             return True
-        if post_dt.hour >= 18:
+        if post_dt.hour >= 15:
             return True
         return False
 
@@ -303,13 +299,6 @@ def is_not_past_date(caption, now):
 
     return True
 
-def is_single_kajian_detail(caption):
-    """Mendeteksi apakah postingan merupakan pengumuman 1 kajian spesifik"""
-    c = caption.lower()
-    indicators = ["ustadz", "ust.", "narasumber", "pemateri", "tema:", "judul:", "kitab:", "masjid", "pukul", "ba'da"]
-    match_count = sum(1 for ind in indicators if ind in c)
-    return match_count >= 1
-
 def is_jabodetabek(text):
     t = text.lower()
     header_match = re.search(r'(?:&lt;&lt;|<<)(.*?)(?:&gt;&gt;|>>)', t)
@@ -334,13 +323,7 @@ def is_jabodetabek(text):
     return has_jabo
 
 def classify_kajian_category(caption):
-    """
-    Klasifikasi Cerdas Offline vs Online:
-    - Jika ada indikator Zoom, Google Meet, Webinar, #kajianonline, atau header << ONLINE >>:
-      Prioritaskan sebagai ONLINE jika tidak ada ajakan hadir langsung di masjid fisik Jabodetabek.
-    - Jika ada lokasi fisik masjid di Jabodetabek:
-      Masuk ke OFFLINE.
-    """
+    """Klasifikasi Cerdas Offline vs Online"""
     c = caption.lower()
 
     # 1. Header eksplisit << ONLINE >>
@@ -364,7 +347,7 @@ def classify_kajian_category(caption):
     if has_online and not has_physical_masjid:
         return "online"
 
-    # 3. Jika tertulis 'kajian online' / 'via zoom' secara tegas (meski ada kota asal panitia): ONLINE
+    # 3. Jika tertulis 'kajian online' / 'via zoom' secara tegas: ONLINE
     if any(k in c for k in ["kajian online", "via zoom", "link zoom", "zoom meeting", "google meet"]):
         if not ("hadir di masjid" in c or "hadirlah di masjid" in c or "datang ke masjid" in c):
             return "online"
@@ -425,7 +408,8 @@ def fetch_telegram_posters(now, seen_urls):
         current_album_caption = ""
         current_album_dt = None
 
-        for page in range(3):
+        # 4 halaman agar mencakup seluruh jadwal akhir pekan
+        for page in range(4):
             if len(raw_offline) >= MAX_POSTERS:
                 break
 
@@ -444,7 +428,8 @@ def fetch_telegram_posters(now, seen_urls):
             if not raw_msgs:
                 break
 
-            for m in reversed(raw_msgs):
+            # BACA URUTAN NORMAL (ATAS KE BAWAH) AGAR CAPTION ALBUM MELEKAT KE SELURUH POSTER
+            for m in raw_msgs:
                 if len(raw_offline) >= MAX_POSTERS:
                     break
 
@@ -481,10 +466,6 @@ def fetch_telegram_posters(now, seen_urls):
                     continue
 
                 kategori = classify_kajian_category(current_album_caption)
-
-                # Jika kajian tunggal, ambil foto pertama saja agar dokumentasi tidak ikut
-                if is_single_kajian_detail(current_album_caption) and len(photos) > 1:
-                    photos = [photos[0]]
 
                 for p_url in photos:
                     if p_url in seen_urls:
@@ -662,12 +643,16 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
                 img = Image.open(BytesIO(resp.content))
                 w, h = img.size
 
+                # Tolak gambar low-res
                 if w < 700 and h < 700:
                     continue
 
-                if w > h * 1.05:
+                # Tolak foto landscape/melebar (kubah, mimbar, parkiran)
+                # Poster resmi 99% berformat portrait
+                if w > h * 1.02:
                     continue
 
+                # Tolak screenshot Google Maps
                 if is_map_image(img):
                     print(f"[FILTER SKIP] Gambar peta Google Maps diabaikan: {caption[:30]}")
                     continue
