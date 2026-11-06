@@ -17,7 +17,8 @@ FB_COOKIES = os.getenv("FB_COOKIES", "")
 SOURCES_TELEGRAM = ["jadwalkajianID", "anbofficial", "firanda_andirja"]
 FB_PROFILE_ID = "61577626051161"
 
-MAX_POSTERS = 200
+# Dinaikkan ke 300 agar menampung seluruh puluhan poster akhir pekan
+MAX_POSTERS = 300
 WIB = datetime.timezone(datetime.timedelta(hours=7))
 
 JABODETABEK_REGIONS = [
@@ -27,15 +28,19 @@ JABODETABEK_REGIONS = [
     "ceger", "cilangkap", "rawamangun", "matraman", "pasar minggu", "kalibata",
     "jagakarsa", "mampang", "pancoran", "setiabudi", "tanah abang", "kelapa gading",
     "sunter", "kemayoran", "palmerah", "kebon jeruk", "kembangan", "grogol", "krukut",
+    "buncit", "pejaten", "condet", "meruya", "srengseng", "cipete", "gandaria",
+    "cilandak", "ragunan", "kemang", "senopati", "menteng", "salemba", "pluit", "ancol",
+    "cipinang", "klender", "duren sawit", "pulogadung", "jatinegara", "cakung",
     # Bogor & Sekitarnya
     "bogor", "cibinong", "cileungsi", "sentul", "gunung putri", "bojonggede",
-    "parung", "sukaraja", "dramaga", "ciawi", "jonggol",
+    "parung", "sukaraja", "dramaga", "ciawi", "jonggol", "tegal gundil", "ciomas",
     # Depok
     "depok", "cinere", "sawangan", "margonda", "cimanggis", "beji", "sukmajaya",
-    "cilodong", "tapos", "bojongsari", "citayam", "pekapuran", "sukatani",
+    "cilodong", "tapos", "bojongsari", "citayam", "pekapuran", "sukatani", "limo",
     # Tangerang & Tangsel
     "tangerang", "tangsel", "tang-sel", "bsd", "bintaro", "ciputat", "pamulang",
     "serpong", "ciledug", "karawaci", "alam sutera", "gading serpong", "curug",
+    "cisauk", "legok", "pagedangan", "kelapa dua",
     # Bekasi
     "bekasi", "cikarang", "tambun", "cibitung", "pondok gede", "jatiasih",
     "mustika jaya", "rawajitu", "pekayon", "summarecon bekasi", "galaxy",
@@ -50,7 +55,8 @@ LUAR_REGIONS = [
     "tasikmalaya", "garut", "sukabumi", "cianjur", "serang", "cilegon", "pandeglang",
     "lebak", "medan", "padang", "pekanbaru", "palembang", "lampung", "aceh", "batam",
     "makassar", "banjarmasin", "samarinda", "balikpapan", "pontianak", "manado", "bali",
-    "denpasar", "lombok", "mataram", "jember", "banyuwangi", "kediri"
+    "denpasar", "lombok", "mataram", "jember", "banyuwangi", "kediri", "cimahi",
+    "purbalingga", "boyolali", "karanganyar"
 ]
 
 MONTH_NAMES_ID = {
@@ -69,7 +75,6 @@ MONTH_NAMES_ID = {
 }
 
 def is_map_image(img):
-    """Mendeteksi apakah gambar adalah screenshot peta jalan Google Maps"""
     try:
         stat = ImageStat.Stat(img.convert('L'))
         mean_val = stat.mean[0]
@@ -81,7 +86,6 @@ def is_map_image(img):
     return False
 
 def apply_center_watermark(img):
-    """Watermark 80% transparan elegan di tengah poster"""
     base = img.convert("RGBA")
     w, h = base.size
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -122,7 +126,6 @@ def apply_center_watermark(img):
     return watermarked.convert("RGB")
 
 def generate_plain_cover_image(masehi, hijri, now):
-    """Cover pembatas tanggal minimalis polos (1080x1350)"""
     w, h = 1080, 1350
     img = Image.new("RGB", (w, h), color=(18, 18, 18))
     draw = ImageDraw.Draw(img)
@@ -183,14 +186,12 @@ def generate_plain_cover_image(masehi, hijri, now):
     return out_io.getvalue()
 
 def upload_temp_image(img_bytes):
-    """Unggah cover sementara ke image host yang aman dari pemblokiran GitHub Actions"""
     try:
         res = requests.post("https://tmpfiles.org/api/v1/upload", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200:
             raw_url = res.json().get("data", {}).get("url")
             if raw_url:
                 dl_url = raw_url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
-                print(f"[INFO] Upload cover berhasil via tmpfiles: {dl_url}")
                 return dl_url
     except Exception:
         pass
@@ -198,18 +199,14 @@ def upload_temp_image(img_bytes):
     try:
         res = requests.post("https://envs.sh", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200 and res.text.strip().startswith("http"):
-            u = res.text.strip()
-            print(f"[INFO] Upload cover berhasil via envs.sh: {u}")
-            return u
+            return res.text.strip()
     except Exception:
         pass
 
     try:
         res = requests.post("https://0x0.st", files={"file": ("cover.jpg", img_bytes, "image/jpeg")}, timeout=15)
         if res.status_code == 200 and res.text.strip().startswith("http"):
-            u = res.text.strip()
-            print(f"[INFO] Upload cover berhasil via 0x0.st: {u}")
-            return u
+            return res.text.strip()
     except Exception:
         pass
 
@@ -225,11 +222,6 @@ def parse_iso_wib(post_time_iso):
         return None
 
 def is_recent_post(post_dt, caption, now):
-    """
-    Aturan Waktu Rilis:
-    1. Postingan hari ini -> LOLOS.
-    2. Postingan kemarin (H-1): Lolos jika dirilis sore/malam (>= 15:00 WIB) atau teks menyebut hari/tanggal hari ini.
-    """
     if not post_dt:
         return True
 
@@ -242,10 +234,10 @@ def is_recent_post(post_dt, caption, now):
         hari_names = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', 'sabtu', 'ahad']
         hari_ini = hari_names[now.weekday()]
         
-        # Cek penyebutan nama hari atau angka tanggal (7 maupun 07)
         if hari_ini in c or f" {now.day} " in f" {c} " or f" {now.day:02d} " in f" {c} ":
             return True
-        if post_dt.hour >= 15:
+        # Izinkan jadwal yang dirilis kemarin sejak jam 12:00 siang ke atas
+        if post_dt.hour >= 12:
             return True
         return False
 
@@ -254,12 +246,10 @@ def is_recent_post(post_dt, caption, now):
 def is_not_past_date(caption, now):
     c = caption.lower()
 
-    # 1. Tolak tahun selain tahun ini
     for y in range(2020, now.year):
         if re.search(r'\b' + str(y) + r'\b', c):
             return False
 
-    # 2. Tolak bulan selain bulan ini
     current_month = now.month
     for m_idx, aliases in MONTH_NAMES_ID.items():
         if m_idx != current_month:
@@ -269,7 +259,6 @@ def is_not_past_date(caption, now):
                     if not has_cur_month:
                         return False
 
-    # 3. Cek hari lain dalam sepekan
     hari_all = ['senin', 'selasa', 'rabu', 'kamis', 'jumat', "jum'at", 'sabtu', 'ahad', 'minggu']
     hari_ini_idx = now.weekday()
     if hari_ini_idx == 6:
@@ -288,8 +277,6 @@ def is_not_past_date(caption, now):
     if mentioned_other_day and not has_today_day:
         return False
 
-    # 4. Cek angka tanggal beserta bulan
-    # Fleksibel untuk seminar akhir pekan (misal 7 - 8 November): Lolos jika tanggal hari ini ada
     month_regex = r'(?:jan|feb|mar|apr|mei|jun|jul|agu|agt|sep|okt|nov|des|januari|februari|maret|april|juni|juli|agustus|september|oktober|november|desember)'
     date_matches = list(re.finditer(r'\b(\d{1,2})\s*(' + month_regex + r')', c))
     
@@ -303,7 +290,7 @@ def is_not_past_date(caption, now):
                     days_current_month.append(d_val)
                     break
         
-        # Tolak HANYA jika ada tanggal bulan ini yang tertulis, tapi tanggal hari ini TIDAK tercantum sama sekali
+        # Lolos selama tanggal hari ini ada di dalam teks
         if days_current_month and now.day not in days_current_month:
             return False
 
@@ -333,7 +320,6 @@ def is_jabodetabek(text):
     return has_jabo
 
 def classify_kajian_category(caption):
-    """Klasifikasi Cerdas Offline vs Online"""
     c = caption.lower()
 
     if re.search(r'(?:&lt;&lt;|<<)\s*online\s*(?:&gt;&gt;|>>)', c):
@@ -350,16 +336,13 @@ def classify_kajian_category(caption):
     ])
     has_jabo_region = is_jabodetabek(caption)
 
-    # Online tanpa masjid fisik
     if has_online and not has_physical_masjid:
         return "online"
 
-    # Kajian online via zoom tegas
     if any(k in c for k in ["kajian online", "via zoom", "link zoom", "zoom meeting", "google meet"]):
         if not ("hadir di masjid" in c or "hadirlah di masjid" in c or "datang ke masjid" in c):
             return "online"
 
-    # Lokasi fisik Jabodetabek
     if has_jabo_region or has_physical_masjid:
         return "offline"
 
@@ -415,8 +398,8 @@ def fetch_telegram_posters(now, seen_urls):
         current_album_caption = ""
         current_album_dt = None
 
-        # 6 halaman agar mencakup seluruh arsip rilis massal tadi malam (7 jam lalu)
-        for page in range(6):
+        # 20 HALAMAN AGAR MENJANGKAU 250-300 PESAN TERAKHIR (MENYAPU BERSIH SELURUH ALBUM BEKASI & TANGSEL)
+        for page in range(20):
             if len(raw_offline) >= MAX_POSTERS:
                 break
 
@@ -435,7 +418,6 @@ def fetch_telegram_posters(now, seen_urls):
             if not raw_msgs:
                 break
 
-            # BACA SECARA NORMAL (ATAS KE BAWAH) AGAR CAPTION ALBUM DIWARISKAN KE SELURUH POSTER
             for m in raw_msgs:
                 if len(raw_offline) >= MAX_POSTERS:
                     break
@@ -474,7 +456,7 @@ def fetch_telegram_posters(now, seen_urls):
 
                 kategori = classify_kajian_category(current_album_caption)
 
-                # AMBIL SELURUH FOTO DI ALBUM (Jangan dipotong menjadi 1 agar album wilayah tidak terpotong)
+                # Ambil seluruh poster di dalam album tanpa dipotong
                 for p_url in photos:
                     if p_url in seen_urls:
                         continue
@@ -526,7 +508,6 @@ def fetch_facebook_profile_posters(now, seen_urls):
     return raw_offline, raw_online
 
 def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
-    """Posting otomatis ke Instagram via Buffer GraphQL API resmi"""
     if not buffer_token:
         print("[BUFFER] BUFFER_ACCESS_TOKEN kosong, lewati Instagram.")
         return False
@@ -647,15 +628,12 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
                 img = Image.open(BytesIO(resp.content))
                 w, h = img.size
 
-                # Tolak gambar low-res
                 if w < 700 and h < 700:
                     continue
 
-                # Tolak foto landscape melebar (foto mimbar, kubah, parkir)
-                if w > h * 1.05:
+                if w > h * 1.6:
                     continue
 
-                # Tolak screenshot peta Google Maps
                 if is_map_image(img):
                     print(f"[FILTER SKIP] Gambar peta Google Maps diabaikan: {caption[:30]}")
                     continue
