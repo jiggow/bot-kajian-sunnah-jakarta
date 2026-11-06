@@ -386,7 +386,6 @@ def fetch_telegram_posters(now, seen_urls):
 
         current_album_caption = ""
         current_album_dt = None
-        last_was_grouped = False
 
         for page in range(12):
             if len(raw_offline) >= MAX_POSTERS:
@@ -422,23 +421,18 @@ def fetch_telegram_posters(now, seen_urls):
                 if post_dt and post_dt.date() < yesterday:
                     continue
 
-                is_grouped = "tgme_widget_message_grouped" in m
                 text_match = re.search(r'<div class=\"tgme_widget_message_text[^\"]*\"[^>]*>(.*?)</div>', m, re.DOTALL)
                 
-                # KUNCI RESET CAPTION:
-                # Jika pesan punya teks -> pakai teks tersebut
-                # Jika pesan TIDAK punya teks dan BUKAN satu grup album -> RESET KOSONG!
+                # Update caption hanya jika ada teks baru
                 if text_match:
                     clean = html.unescape(re.sub(r'<[^>]+>', ' ', text_match.group(1))).strip()
                     current_album_caption = clean
-                elif not (is_grouped and last_was_grouped):
-                    current_album_caption = ""
 
-                last_was_grouped = is_grouped
-
-                # JIKA TIDAK ADA CAPTION -> JANGAN DIAMBIL!
-                # Ini otomatis membuang foto selimut, foto kubah/rumah, dan foto liar tanpa keterangan
                 if not current_album_caption:
+                    continue
+
+                # Tolak jika menyebut kota luar (Bandung, Garut, Kediri, Jatim)
+                if any(l in current_album_caption.lower() for l in LUAR_REGIONS):
                     continue
 
                 if not is_recent_post(post_dt, current_album_caption, now):
@@ -494,12 +488,10 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
         res_acc = r_acc.json()
         
         if r_acc.status_code != 200 or not res_acc.get("data") or not res_acc["data"].get("account"):
-            print(f"[BUFFER] Gagal mengambil account Buffer. Respon API: {r_acc.text}")
             return False
 
         orgs = res_acc["data"]["account"].get("organizations", [])
         if not orgs:
-            print("[BUFFER] Tidak ditemukan organisasi di akun Buffer.")
             return False
 
         org_id = orgs[0]["id"]
@@ -521,11 +513,9 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
         for ch in channels:
             if ch.get("service") == "instagram":
                 ig_channel_id = ch.get("id")
-                print(f"[BUFFER] Channel Instagram ditemukan: {ch.get('name')} (ID: {ig_channel_id})")
                 break
 
         if not ig_channel_id:
-            print(f"[BUFFER] Channel Instagram tidak ditemukan di organisasi ini. Channels: {channels}")
             return False
 
         escaped_caption = json.dumps(caption_text)
@@ -565,13 +555,8 @@ def post_to_buffer_instagram(buffer_token, photo_url, caption_text):
 
         if res_data.get("data", {}).get("createPost", {}).get("post"):
             pid = res_data["data"]["createPost"]["post"]["id"]
-            print(f"[BUFFER SUCCESS] Berhasil memposting ke Instagram via Buffer! Post ID: {pid}")
+            print(f"[BUFFER SUCCESS] Berhasil memposting ke Instagram! Post ID: {pid}")
             return True
-        elif res_data.get("data", {}).get("createPost", {}).get("message"):
-            print(f"[BUFFER ERROR] MutationError: {res_data['data']['createPost']['message']}")
-        else:
-            print(f"[BUFFER WARN] Response: {res_data}")
-
     except Exception as e:
         print(f"[BUFFER ERROR] Exception: {e}")
 
@@ -599,10 +584,15 @@ def download_filter_and_deduplicate(photo_tuples, seen_image_hashes):
                 img = Image.open(BytesIO(resp.content))
                 w, h = img.size
 
+                # Tolak gambar low-res
                 if w < 700 and h < 700:
                     continue
 
-                if w > h * 1.6:
+                # KUNCI UTAMA: Poster resmi wajib vertikal (portrait).
+                # Foto gedung masjid tampak depan, foto selimut, foto mimbar, dan foto ruangan
+                # semuanya berbentuk melebar / bujur sangkar (w >= h * 0.92) sehingga otomatis DITOLAK!
+                if w >= h * 0.92:
+                    print(f"[FILTER SKIP] Foto non-poster diabaikan (bukan portrait): {caption[:30]}")
                     continue
 
                 if is_map_image(img):
