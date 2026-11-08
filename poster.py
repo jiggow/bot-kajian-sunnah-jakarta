@@ -25,7 +25,9 @@ MAX_POSTERS = 300
 MAX_PAGES_PER_SOURCE = 40        # batas halaman t.me/s per sumber
 DATE_LOOKBACK_DAYS = 5           # poster yg caption-nya menyebut TANGGAL HARI INI boleh diposting s/d N hari sebelumnya
 WEEKDAY_LOOKBACK_DAYS = 3        # caption yg hanya menyebut NAMA HARI ini (tanpa tanggal)
-ACCEPT_UNKNOWN_REGION = True     # caption ada masjid/jalan tapi tanpa nama kota -> dianggap offline (set False kalau mau ketat)
+ACCEPT_UNKNOWN_REGION = False    # False = WAJIB ada nama wilayah Jabodetabek di caption (anti bocor). True = longgar
+TARGET_MIN_LONG_SIDE = 1280      # gambar yg lebih kecil di-upscale (LANCZOS) sampai sisi terpanjang segini
+SEND_AS_DOCUMENT = False         # True = kirim sbg file (kualitas ASLI, tanpa kompresi Telegram), tampil sbg file bukan galeri
 DOWNLOAD_WORKERS = 8
 MIN_SIDE = 500                   # gambar ditolak jika KEDUA sisi < MIN_SIDE
 MAX_ASPECT = 2.0                 # lebar/tinggi > ini dianggap banner (16:9 = 1.78 tetap lolos)
@@ -45,7 +47,7 @@ JABODETABEK_REGIONS = [
     "cilandak", "ragunan", "kemang", "senopati", "menteng", "salemba", "pluit", "ancol",
     "cipinang", "klender", "duren sawit", "pulogadung", "jatinegara", "cakung",
     "lebak bulus", "fatmawati", "pondok indah", "pondok labu", "cipayung", "ciracas",
-    "kramat jati", "joglo", "sudirman", "thamrin", "gambir", "cawang", "kampung melayu",
+    "kramat jati", "gambir", "cawang", "kampung melayu",
     "lenteng agung", "tanjung priok", "cengkareng", "kalideres", "tambora", "senen",
     "cikini", "duren tiga", "kebayoran lama", "kebayoran baru", "pesanggrahan",
     # Bogor & Sekitarnya
@@ -75,7 +77,26 @@ LUAR_REGIONS = [
     "lebak", "medan", "padang", "pekanbaru", "palembang", "lampung", "aceh", "batam",
     "makassar", "banjarmasin", "samarinda", "balikpapan", "pontianak", "manado", "bali",
     "denpasar", "lombok", "mataram", "jember", "banyuwangi", "kediri", "cimahi",
-    "purbalingga", "boyolali", "karanganyar", "jawa timur", "jatim", "jawa tengah", "jateng"
+    "purbalingga", "boyolali", "karanganyar", "jawa timur", "jatim", "jawa tengah", "jateng",
+    # Jawa Timur
+    "madiun", "ngawi", "magetan", "ponorogo", "pacitan", "trenggalek", "tulungagung", "blitar",
+    "nganjuk", "jombang", "mojokerto", "sidoarjo", "gresik", "lamongan", "tuban", "bojonegoro",
+    "lumajang", "probolinggo", "pasuruan", "situbondo", "bondowoso", "pamekasan", "sumenep",
+    "bangkalan", "sampang", "madura",
+    # Jawa Tengah & DIY
+    "magelang", "temanggung", "wonosobo", "banjarnegara", "purwokerto", "banyumas", "cilacap",
+    "kebumen", "purworejo", "kudus", "jepara", "pati", "rembang", "blora", "grobogan", "demak",
+    "kendal", "batang", "pekalongan", "pemalang", "tegal", "brebes", "salatiga", "ungaran",
+    "sragen", "wonogiri", "sukoharjo",
+    # Jawa Barat (di luar Bodebek)
+    "subang", "purwakarta", "karawang", "indramayu", "majalengka", "sumedang", "ciamis",
+    "pangandaran", "kuningan kab", "kabupaten kuningan", "lembang", "soreang",
+    # Luar Jawa
+    "sumatera", "sumatra", "kalimantan", "sulawesi", "papua", "riau", "jambi", "bengkulu",
+    "bangka", "belitung", "kupang", "ntt", "ntb", "jayapura", "ambon", "ternate", "kendari",
+    "palu", "gorontalo", "tarakan", "bandar lampung", "bukittinggi", "pematangsiantar",
+    "binjai", "dumai", "tanjung pinang", "tanjungpinang", "singkawang", "palangkaraya",
+    "malaysia", "singapura", "brunei"
 ]
 
 # frasa yang mengandung kata di LUAR_REGIONS tapi sebenarnya Jakarta
@@ -228,6 +249,16 @@ def encode_jpeg(img):
         if buf.tell() <= 9 * 1024 * 1024:
             break
     return buf.getvalue()
+
+
+def encode_output(img):
+    """PNG (lossless) kalau muat <=9MB supaya hanya ada SATU kali kompresi (oleh Telegram).
+    Kalau terlalu besar, JPEG q95 4:4:4."""
+    buf = BytesIO()
+    img.save(buf, format="PNG", optimize=False, compress_level=6)
+    if buf.tell() <= 9 * 1024 * 1024:
+        return buf.getvalue(), "png", "image/png"
+    return encode_jpeg(img), "jpg", "image/jpeg"
 
 
 def generate_plain_cover_image(masehi, hijri, now):
@@ -722,9 +753,13 @@ def download_filter_and_deduplicate(photo_tuples, seen):
 
             if max(img.size) > 2560:
                 img.thumbnail((2560, 2560), Image.LANCZOS)
+            elif max(img.size) < TARGET_MIN_LONG_SIDE:
+                scale = TARGET_MIN_LONG_SIDE / max(img.size)
+                img = img.convert("RGB").resize(
+                    (round(img.size[0] * scale), round(img.size[1] * scale)), Image.LANCZOS)
 
-            hd_bytes = encode_jpeg(apply_center_watermark(img))
-            unique_photos.append((hd_bytes, caption, p_url))
+            data, ext, mime = encode_output(apply_center_watermark(img))
+            unique_photos.append((data, caption, p_url, ext, mime))
             stats["lolos"] += 1
         except Exception as e:
             stats["error_proses"] += 1
@@ -776,34 +811,36 @@ def plan_chunks(items, size=10):
     return chunks
 
 
-def _send_single_photo(img_bytes):
-    return _tg_request("sendPhoto", data={"chat_id": CHANNEL_ID},
-                       files={"photo": ("poster.jpg", img_bytes, "image/jpeg")}, retries=3)
+def _send_single(item):
+    field, method = ("document", "sendDocument") if SEND_AS_DOCUMENT else ("photo", "sendPhoto")
+    return _tg_request(method, data={"chat_id": CHANNEL_ID},
+                       files={field: (f"poster.{item[3]}", item[0], item[4])}, retries=3)
 
 
 def send_albums_from_bytes(photo_items, category_name="Offline"):
     if not photo_items:
         return
 
+    media_type = "document" if SEND_AS_DOCUMENT else "photo"
     chunks = plan_chunks(photo_items)
     sent, failed = 0, 0
 
     for idx, chunk in enumerate(chunks, 1):
         if len(chunk) == 1:
-            ok = _send_single_photo(chunk[0][0])
+            ok = _send_single(chunk[0])
         else:
             files, media = {}, []
             for i, item in enumerate(chunk):
-                field = f"photo_{i}"
-                files[field] = (f"{field}.jpg", item[0], "image/jpeg")
-                media.append({"type": "photo", "media": f"attach://{field}"})
+                field = f"file_{i}"
+                files[field] = (f"{field}.{item[3]}", item[0], item[4])
+                media.append({"type": media_type, "media": f"attach://{field}"})
             ok = _tg_request("sendMediaGroup", data={"chat_id": CHANNEL_ID, "media": json.dumps(media)}, files=files)
 
             if not ok:
                 print(f"[FALLBACK] Album {category_name} #{idx} gagal, kirim satu per satu...")
                 ok_count = 0
                 for item in chunk:
-                    if _send_single_photo(item[0]):
+                    if _send_single(item):
                         ok_count += 1
                     time.sleep(2)
                 sent += ok_count
@@ -814,7 +851,7 @@ def send_albums_from_bytes(photo_items, category_name="Offline"):
 
         if ok:
             sent += len(chunk)
-            print(f"[SUCCESS] Album {category_name} #{idx} ({len(chunk)} poster HD) terkirim.")
+            print(f"[SUCCESS] Album {category_name} #{idx} ({len(chunk)} poster) terkirim.")
         else:
             failed += len(chunk)
 
