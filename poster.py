@@ -116,9 +116,16 @@ PHYSICAL_RE = re.compile(
     r"|ponpes|pondok|pesantren|ma'?had|markaz|islamic center|(?<![a-z])aula|kampus|universitas|sekolah"
     r"|hotel|ruko|perumahan|kompleks|komplek|maps\.app\.goo\.gl|goo\.gl/maps|google\.com/maps|g\.co/kgs"
 )
-# "Lokasi: Zoom" / "Tempat: Via Zoom" bukan lokasi fisik
+# "Lokasi: Zoom" / "Tempat: Via Aplikasi Zoom" / "Platform: Live YouTube" bukan lokasi fisik
 ONLINE_LOCATION_RE = re.compile(
-    r"(?:lokasi|tempat|alamat|platform|media)\s*:\s*(?:via\s+)?(?:zoom|google meet|online|youtube|live streaming|telegram|whatsapp|instagram)"
+    r"(?:lokasi|tempat|alamat|platform|media)\s*:\s*(?:[a-z]+\s+){0,3}?"
+    r"(?:zoom|google meet|meet|online|daring|youtube|live streaming|streaming|telegram|whatsapp|instagram)"
+)
+# Bukti KUAT acara berlangsung di tempat fisik (alamat/jalan/peta/"Lokasi: ...").
+# Nama masjid/pondok/ma'had saja TIDAK cukup (sering hanya afiliasi pemateri atau penyelenggara).
+VENUE_RE = re.compile(
+    r"(?<![a-z])jl\.?\s|(?<![a-z])jalan\s|alamat|(?:lokasi|tempat)\s*:"
+    r"|maps\.app\.goo\.gl|goo\.gl/maps|google\.com/maps|g\.co/kgs"
 )
 OFFLINE_RE = re.compile(
     r"(?<![a-z])offline(?![a-z])|tatap muka|hadir langsung|datang langsung|hadir di masjid|hadirlah di masjid|datang ke masjid"
@@ -499,23 +506,24 @@ def classify_kajian_category(caption, return_reason=False):
     header_jabo = bool(header and JABO_RE.search(header))
     has_luar = (not header_jabo) and bool(LUAR_RE.search(c_luar))
     has_jabo = header_jabo or bool(JABO_RE.search(c))
-    has_physical = bool(PHYSICAL_RE.search(c_loc))
+    has_physical = bool(PHYSICAL_RE.search(c_loc))   # longgar (masjid, pondok, dll)
+    venue = bool(VENUE_RE.search(c_loc))             # ketat (alamat/jalan/peta/lokasi:)
     offline_word = bool(OFFLINE_RE.search(c))
 
     hard = any(k in c for k in HARD_ONLINE)
     soft = any(k in c for k in SOFT_ONLINE)
     weak = bool(re.search(r"(?<![a-z])online(?![a-z])", c))
 
-    # Daerah luar Jabodetabek: hanya boleh lolos sebagai online jika murni link/platform tanpa lokasi fisik
-    if has_luar and (has_physical or not hard):
+    # Daerah luar Jabodetabek: hanya lolos sebagai online jika murni link meeting tanpa alamat fisik
+    if has_luar and (venue or not hard):
         return out("ignore", "daerah luar Jabodetabek")
 
-    # ONLINE: harus ada bukti online, TANPA tanda offline
-    if not offline_word:
+    # ONLINE: ada bukti online, TANPA kata offline dan TANPA alamat/lokasi fisik
+    if not offline_word and not venue:
         if soft:
             return out("online", "frasa 'kajian online'/'secara online'")
-        if hard and not has_physical:
-            return out("online", "link/platform meeting tanpa lokasi fisik")
+        if hard:
+            return out("online", "link/platform meeting (zoom/meet/dll)")
         if weak and not has_physical:
             return out("online", "kata 'online' tanpa lokasi fisik")
 
@@ -692,6 +700,11 @@ def fetch_telegram_posters(now, seen_urls):
                 continue
 
             kategori, why = classify_kajian_category(caption, return_reason=True)
+            if kategori == "ignore" and caption not in logged_online and len(logged_online) < 60:
+                low = caption.lower()
+                if "online" in low or "zoom" in low or "daring" in low:
+                    logged_online.add(caption)
+                    print(f"[ONLINE-DITOLAK] ({why}) {caption[:110]!r}")
             if kategori == "online" and caption not in logged_online:
                 logged_online.add(caption)
                 print(f"[ONLINE] ({why}) {caption[:90]!r}")
