@@ -102,16 +102,27 @@ LUAR_REGIONS = [
 # frasa yang mengandung kata di LUAR_REGIONS tapi sebenarnya Jakarta
 LUAR_SAFE_PHRASES = ["lebak bulus", "medan merdeka"]
 
-ONLINE_KEYWORDS = [
-    "online", "zoom", "google meet", "webinar", "virtual", "#kajianonline",
-    "live zoom", "link zoom", "meeting id", "passcode", "zoom.us", "anb channel"
+# Bukti kuat kajian online (ada link/platform pertemuan)
+HARD_ONLINE = [
+    "zoom.us", "meeting id", "passcode", "link zoom", "via zoom", "live zoom",
+    "zoom meeting", "google meet", "meet.google.com", "webinar"
 ]
-STRICT_ONLINE_KEYWORDS = ["kajian online", "via zoom", "link zoom", "zoom meeting", "google meet"]
-PHYSICAL_MARKERS = [
-    "masjid ", "musholla ", "mushola ", "mushalla ", "gedung ", "jl.", "jalan ",
-    "lokasi :", "lokasi:", "tempat :", "tempat:", "alamat", "ponpes", "pondok pesantren",
-    "markaz ", "islamic center", "aula "
-]
+# Penyebutan eksplisit bahwa acaranya online
+SOFT_ONLINE = ["kajian online", "kajian daring", "secara online", "via online", "#kajianonline", "online via"]
+
+# Lokasi fisik: kalau ada ini, kajian TIDAK boleh masuk online kecuali ada penyebutan eksplisit
+PHYSICAL_RE = re.compile(
+    r"masjid|mesjid|musholla|mushola|mushalla|gedung|(?<![a-z])jl\.?\s|(?<![a-z])jalan\s|lokasi|tempat\s*:|alamat"
+    r"|ponpes|pondok|pesantren|ma'?had|markaz|islamic center|(?<![a-z])aula|kampus|universitas|sekolah"
+    r"|hotel|ruko|perumahan|kompleks|komplek|maps\.app\.goo\.gl|goo\.gl/maps|google\.com/maps|g\.co/kgs"
+)
+# "Lokasi: Zoom" / "Tempat: Via Zoom" bukan lokasi fisik
+ONLINE_LOCATION_RE = re.compile(
+    r"(?:lokasi|tempat|alamat|platform|media)\s*:\s*(?:via\s+)?(?:zoom|google meet|online|youtube|live streaming|telegram|whatsapp|instagram)"
+)
+OFFLINE_RE = re.compile(
+    r"(?<![a-z])offline(?![a-z])|tatap muka|hadir langsung|datang langsung|hadir di masjid|hadirlah di masjid|datang ke masjid"
+)
 BAD_KEYWORDS = ["ayam goreng", "mbok berek", "tempat parkir", "denah lokasi"]
 
 MONTH_NAMES_ID = {
@@ -467,7 +478,10 @@ def get_dates():
 # =====================================================================
 # KLASIFIKASI OFFLINE / ONLINE
 # =====================================================================
-def classify_kajian_category(caption):
+def classify_kajian_category(caption, return_reason=False):
+    def out(cat, why):
+        return (cat, why) if return_reason else cat
+
     c = norm_text(caption)
 
     header_m = HEADER_RE.search(c)
@@ -475,38 +489,43 @@ def classify_kajian_category(caption):
 
     # Header eksplisit << ONLINE >>
     if header and re.search(r"(?<![a-z])online(?![a-z])", header):
-        return "online"
+        return out("online", "header ONLINE")
 
-    header_jabo = bool(header and JABO_RE.search(header))
-
-    # Tolak jika menyebut daerah luar Jabodetabek (kecuali header sudah tegas menyebut Jabodetabek)
-    c_luar = c
+    c_loc = ONLINE_LOCATION_RE.sub(" ", c)       # buang "Lokasi: Zoom" dkk
+    c_luar = c_loc
     for phrase in LUAR_SAFE_PHRASES:
         c_luar = c_luar.replace(phrase, " ")
-    if not header_jabo and LUAR_RE.search(c_luar):
-        return "ignore"
 
+    header_jabo = bool(header and JABO_RE.search(header))
+    has_luar = (not header_jabo) and bool(LUAR_RE.search(c_luar))
     has_jabo = header_jabo or bool(JABO_RE.search(c))
-    has_online = any(k in c for k in ONLINE_KEYWORDS)
-    has_physical = any(k in c for k in PHYSICAL_MARKERS)
+    has_physical = bool(PHYSICAL_RE.search(c_loc))
+    offline_word = bool(OFFLINE_RE.search(c))
 
-    if has_online and not has_physical:
-        return "online"
+    hard = any(k in c for k in HARD_ONLINE)
+    soft = any(k in c for k in SOFT_ONLINE)
+    weak = bool(re.search(r"(?<![a-z])online(?![a-z])", c))
 
-    if any(k in c for k in STRICT_ONLINE_KEYWORDS):
-        if not any(k in c for k in ("hadir di masjid", "hadirlah di masjid", "datang ke masjid")):
-            return "online"
+    # Daerah luar Jabodetabek: hanya boleh lolos sebagai online jika murni link/platform tanpa lokasi fisik
+    if has_luar and (has_physical or not hard):
+        return out("ignore", "daerah luar Jabodetabek")
 
+    # ONLINE: harus ada bukti online, TANPA tanda offline
+    if not offline_word:
+        if soft:
+            return out("online", "frasa 'kajian online'/'secara online'")
+        if hard and not has_physical:
+            return out("online", "link/platform meeting tanpa lokasi fisik")
+        if weak and not has_physical:
+            return out("online", "kata 'online' tanpa lokasi fisik")
+
+    # OFFLINE: wajib wilayah Jabodetabek
     if has_jabo:
-        return "offline"
-
-    if has_online:
-        return "online"
-
+        return out("offline", "wilayah Jabodetabek")
     if ACCEPT_UNKNOWN_REGION and has_physical:
-        return "offline"
+        return out("offline", "lokasi fisik tanpa kota")
 
-    return "ignore"
+    return out("ignore", "bukan online & wilayah tidak dikenali")
 
 
 # =====================================================================
@@ -650,6 +669,7 @@ def fetch_telegram_posters(now, seen_urls):
     for source in SOURCES_TELEGRAM:
         print(f"[INFO] Membaca feed Telegram @{source}...")
         stats = Counter()
+        logged_online = set()
 
         msgs = fetch_source_messages(source, headers, cutoff)
         msgs = assign_captions(msgs)
@@ -671,7 +691,10 @@ def fetch_telegram_posters(now, seen_urls):
                 stats["bukan_hari_ini"] += n
                 continue
 
-            kategori = classify_kajian_category(caption)
+            kategori, why = classify_kajian_category(caption, return_reason=True)
+            if kategori == "online" and caption not in logged_online:
+                logged_online.add(caption)
+                print(f"[ONLINE] ({why}) {caption[:90]!r}")
             if kategori == "ignore":
                 stats["region_ditolak"] += n
                 continue
