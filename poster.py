@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import json
 import time
 import html
@@ -11,6 +12,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageStat
+
+# log langsung tampil di GitHub Actions (tanpa buffering) supaya kelihatan progres/macetnya
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 # =====================================================================
 # KONFIGURASI
@@ -29,6 +36,8 @@ ACCEPT_UNKNOWN_REGION = False    # False = WAJIB ada nama wilayah Jabodetabek di
 TARGET_MIN_LONG_SIDE = 1280      # gambar yg lebih kecil di-upscale (LANCZOS) sampai sisi terpanjang segini
 SEND_AS_DOCUMENT = False         # True = kirim sbg file (kualitas ASLI, tanpa kompresi Telegram), tampil sbg file bukan galeri
 DOWNLOAD_WORKERS = 8
+FETCH_TIME_BUDGET = 150          # detik maksimum membaca feed per sumber (anti-macet)
+PNG_MAX_BYTES = 3 * 1024 * 1024  # PNG lebih besar dari ini -> JPEG q95 supaya upload cepat
 MIN_SIDE = 500                   # gambar ditolak jika KEDUA sisi < MIN_SIDE
 MAX_ASPECT = 2.0                 # lebar/tinggi > ini dianggap banner (16:9 = 1.78 tetap lolos)
 DHASH_MAX_DIST = 4               # dari 256 bit; hanya membuang duplikat yang nyaris identik
@@ -274,7 +283,7 @@ def encode_output(img):
     Kalau terlalu besar, JPEG q95 4:4:4."""
     buf = BytesIO()
     img.save(buf, format="PNG", optimize=False, compress_level=6)
-    if buf.tell() <= 9 * 1024 * 1024:
+    if buf.tell() <= PNG_MAX_BYTES:
         return buf.getvalue(), "png", "image/png"
     return encode_jpeg(img), "jpg", "image/jpeg"
 
@@ -592,8 +601,12 @@ def parse_message_chunk(chunk):
 def fetch_source_messages(source, headers, cutoff_date):
     url = f"https://t.me/s/{source}"
     msgs = {}
+    started = time.time()
 
     for page in range(MAX_PAGES_PER_SOURCE):
+        if time.time() - started > FETCH_TIME_BUDGET:
+            print(f"[WARN] @{source}: batas waktu baca feed tercapai di halaman {page}")
+            break
         html_content = http_get(url, headers)
         if not html_content:
             print(f"[ERROR] Gagal membuka {url}")
@@ -1008,6 +1021,7 @@ def run_daily_job():
     if not BOT_TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN belum di-set.")
 
+    T0 = time.time()
     now = datetime.datetime.now(WIB)
     masehi, hijri = get_dates()
 
@@ -1015,20 +1029,22 @@ def run_daily_job():
     seen = {"md5": set(), "dhash": []}
 
     tele_offline, tele_online = fetch_telegram_posters(now, seen_urls)
+    print(f"[TIME] baca feed selesai: {time.time() - T0:.0f}s")
     print(f"[INFO] Kandidat sebelum filter gambar -> offline: {len(tele_offline)}, online: {len(tele_online)}")
 
     # 1. KAJIAN OFFLINE
     unique_offline = download_filter_and_deduplicate(tele_offline, seen)
-    print(f"Total Poster Offline HD: {len(unique_offline)}")
+    print(f"Total Poster Offline HD: {len(unique_offline)}  [TIME] {time.time() - T0:.0f}s")
 
     if unique_offline:
         judul_offline = "Kajian Offline & Khutbah Jumat" if now.weekday() == 4 else "Kajian Offline"
         send_message(f"{judul_offline}\n{masehi}\n{hijri}")
         send_albums_from_bytes(unique_offline, category_name="Offline")
+        print(f"[TIME] kirim offline selesai: {time.time() - T0:.0f}s")
 
     # 2. KAJIAN ONLINE
     unique_online = download_filter_and_deduplicate(tele_online, seen)
-    print(f"Total Poster Online HD: {len(unique_online)}")
+    print(f"Total Poster Online HD: {len(unique_online)}  [TIME] {time.time() - T0:.0f}s")
 
     if unique_online:
         send_message(f"Kajian Online\n{masehi}\n{hijri}")
